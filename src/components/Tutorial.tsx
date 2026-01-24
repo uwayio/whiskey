@@ -1,32 +1,64 @@
 import { useState, useEffect } from "react";
 
+const CALIBRATION_SENTENCES = [
+  "The quick brown fox jumps over the lazy dog.",
+  "Please call Stella and ask her to bring these things.",
+  "She sells seashells by the seashore.",
+];
+
 interface TutorialStep {
   id: string;
   title: string;
   description: string;
   targetSelector?: string;
-  action?: "click" | "record" | "navigate";
+  action?: "click" | "record" | "navigate" | "calibrate";
   waitForInteraction?: boolean;
+  calibrationSentence?: string;
+}
+
+interface CalibrationSample {
+  sentence_id: number;
+  expected_text: string;
+  audio_samples: number[];
 }
 
 const tutorialSteps: TutorialStep[] = [
   {
     id: "welcome",
     title: "Welcome to Whiskey!",
-    description: "Let's take a quick tour of the app. You can interact with features as we go.",
+    description: "Let's take a quick tour and optimize the app for your voice.",
   },
   {
-    id: "record",
-    title: "Record Your Voice",
-    description: "Click the microphone button or press ⌘+Shift+Space to start recording. Try it now!",
+    id: "calibrate-1",
+    title: "Voice Calibration (1/3)",
+    description: "Read this sentence aloud:",
     targetSelector: "[data-tutorial='record-button']",
-    action: "record",
+    action: "calibrate",
     waitForInteraction: true,
+    calibrationSentence: CALIBRATION_SENTENCES[0],
+  },
+  {
+    id: "calibrate-2",
+    title: "Voice Calibration (2/3)",
+    description: "Great! Now read this one:",
+    targetSelector: "[data-tutorial='record-button']",
+    action: "calibrate",
+    waitForInteraction: true,
+    calibrationSentence: CALIBRATION_SENTENCES[1],
+  },
+  {
+    id: "calibrate-3",
+    title: "Voice Calibration (3/3)",
+    description: "Last one:",
+    targetSelector: "[data-tutorial='record-button']",
+    action: "calibrate",
+    waitForInteraction: true,
+    calibrationSentence: CALIBRATION_SENTENCES[2],
   },
   {
     id: "transcription",
     title: "See Your Transcription",
-    description: "After recording, your speech is transcribed locally using Whisper AI. The text appears here and is copied to your clipboard.",
+    description: "Your speech is transcribed locally. We're now optimizing settings for your voice in the background!",
     targetSelector: "[data-tutorial='transcription-area']",
   },
   {
@@ -56,12 +88,16 @@ interface Props {
   onComplete: () => void;
   isRecording: boolean;
   currentView: "main" | "settings" | "history";
+  lastTranscription?: string;
+  onStartCalibration?: (samples: CalibrationSample[]) => void;
 }
 
-export default function Tutorial({ onComplete, isRecording, currentView }: Props) {
+export default function Tutorial({ onComplete, isRecording, currentView, lastTranscription: _lastTranscription, onStartCalibration: _onStartCalibration }: Props) {
   const [currentStep, setCurrentStep] = useState(0);
   const [highlightPosition, setHighlightPosition] = useState<DOMRect | null>(null);
   const [hasInteracted, setHasInteracted] = useState(false);
+  // Calibration samples will be used in Task 9 when wiring up App.tsx
+  const [_calibrationSamples, _setCalibrationSamples] = useState<CalibrationSample[]>([]);
 
   const step = tutorialSteps[currentStep];
 
@@ -93,6 +129,9 @@ export default function Tutorial({ onComplete, isRecording, currentView }: Props
   // Track interactions
   useEffect(() => {
     if (step.id === "record" && isRecording) {
+      setHasInteracted(true);
+    }
+    if (step.id.startsWith("calibrate-") && isRecording) {
       setHasInteracted(true);
     }
   }, [isRecording, step.id]);
@@ -199,6 +238,14 @@ export default function Tutorial({ onComplete, isRecording, currentView }: Props
           {/* Content */}
           <h3 className="text-lg font-semibold text-gray-900 mb-2">{step.title}</h3>
           <p className="text-gray-600 text-sm mb-4">{step.description}</p>
+
+          {step.calibrationSentence && (
+            <div className="my-4 p-4 bg-orange-50 rounded-xl border-2 border-orange-200">
+              <p className="text-lg font-medium text-gray-900 italic">
+                "{step.calibrationSentence}"
+              </p>
+            </div>
+          )}
 
           {/* Interaction hint */}
           {step.waitForInteraction && !hasInteracted && (
