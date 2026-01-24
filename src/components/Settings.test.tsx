@@ -839,7 +839,7 @@ describe('Settings API Key Validation', () => {
   });
 
   it('validates OpenAI API key', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+    mockedInvoke.mockImplementation(async (cmd: string, _args?: unknown) => {
       if (cmd === 'get_settings') return { ...mockSettings, openai_api_key: 'sk-test', ai_provider: 'openai' };
       if (cmd === 'check_accessibility_permission') return true;
       if (cmd === 'detect_acceleration') return mockAccelerationInfo;

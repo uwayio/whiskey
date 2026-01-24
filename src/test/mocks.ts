@@ -54,10 +54,10 @@ export const mockTranscriptionResult = {
 };
 
 // Setup invoke mock with default responses
-export function setupInvokeMock() {
+export async function setupInvokeMock() {
   const { invoke } = vi.mocked(await import('@tauri-apps/api/core'));
 
-  invoke.mockImplementation(async (cmd: string, args?: unknown) => {
+  invoke.mockImplementation(async (cmd: string, _args?: unknown) => {
     switch (cmd) {
       case 'is_configured':
         return true;
