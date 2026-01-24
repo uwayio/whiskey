@@ -32,6 +32,12 @@ interface Stats {
   avgWordsPerMinute: number;
 }
 
+interface CalibrationSample {
+  sentence_id: number;
+  expected_text: string;
+  audio_samples: number[];
+}
+
 function App() {
   const [view, setView] = useState<View>("main");
   const [isRecording, setIsRecording] = useState(false);
@@ -169,6 +175,14 @@ function App() {
       setError(String(e));
     }
   }, []);
+
+  async function handleStartCalibration(samples: CalibrationSample[]) {
+    try {
+      await invoke("start_calibration", { samples });
+    } catch (e) {
+      console.error("Failed to start calibration:", e);
+    }
+  }
 
   if (view === "onboarding") {
     return (
@@ -413,6 +427,7 @@ function App() {
           onComplete={completeTutorial}
           isRecording={isRecording}
           currentView={view as "main" | "settings" | "history"}
+          onStartCalibration={handleStartCalibration}
         />
       )}
     </div>
