@@ -51,6 +51,29 @@ interface TranscriptionInfo {
   coreml_enabled: boolean;
 }
 
+interface CalibrationResult {
+  completed_at: string;
+  samples_used: number;
+  best_settings: {
+    noise_reduction_enabled: boolean;
+    noise_reduction_strength: number;
+    entropy_threshold: number;
+  };
+  baseline_wer: number;
+  optimized_wer: number;
+  improvement_percent: number;
+  status: "pending" | "running" | "complete" | "failed";
+}
+
+interface CalibrationProgress {
+  current_test: number;
+  total_tests: number;
+  current_sentence: number;
+  total_sentences: number;
+  percent: number;
+  status: "pending" | "running" | "complete" | "failed";
+}
+
 interface Props {
   onBack: () => void;
 }
@@ -95,6 +118,8 @@ export default function Settings({ onBack: _onBack }: Props) {
   const [accelerationInfo, setAccelerationInfo] = useState<AccelerationInfo | null>(null);
   const [downloadedModels, setDownloadedModels] = useState<ModelInfo[]>([]);
   const [transcriptionInfo, setTranscriptionInfo] = useState<TranscriptionInfo | null>(null);
+  const [calibrationResult, setCalibrationResult] = useState<CalibrationResult | null>(null);
+  const [calibrationProgress, setCalibrationProgress] = useState<CalibrationProgress | null>(null);
 
   useEffect(() => {
     loadSettings();
@@ -102,6 +127,7 @@ export default function Settings({ onBack: _onBack }: Props) {
     loadAccelerationInfo();
     loadDownloadedModels();
     loadTranscriptionInfo();
+    loadCalibrationResult();
 
     // Listen for download progress updates (legacy)
     const unlistenLegacy = listen<number>("download-progress", (event) => {
@@ -119,9 +145,22 @@ export default function Settings({ onBack: _onBack }: Props) {
       setDownloadProgress(event.payload);
     });
 
+    // Listen for calibration progress updates
+    const unlistenProgress = listen<CalibrationProgress>("calibration-progress", (event) => {
+      setCalibrationProgress(event.payload);
+    });
+
+    // Listen for calibration complete events
+    const unlistenComplete = listen<CalibrationResult>("calibration-complete", (event) => {
+      setCalibrationResult(event.payload);
+      setCalibrationProgress(null);
+    });
+
     return () => {
       unlistenLegacy.then((fn) => fn());
       unlistenNew.then((fn) => fn());
+      unlistenProgress.then((fn) => fn());
+      unlistenComplete.then((fn) => fn());
     };
   }, []);
 
@@ -168,6 +207,15 @@ export default function Settings({ onBack: _onBack }: Props) {
     } catch (e) {
       // Whisper might not be initialized yet
       console.log("Transcription info not available:", e);
+    }
+  }
+
+  async function loadCalibrationResult() {
+    try {
+      const result = await invoke<CalibrationResult | null>("get_calibration_result");
+      setCalibrationResult(result);
+    } catch (e) {
+      console.error("Failed to load calibration result:", e);
     }
   }
 
@@ -743,6 +791,67 @@ export default function Settings({ onBack: _onBack }: Props) {
             </div>
           </div>
         )}
+
+        {/* Voice Calibration Section */}
+        <div className="bg-white rounded-2xl p-6 shadow-sm">
+          <h2 className="text-lg font-semibold text-gray-900 mb-4">Voice Calibration</h2>
+          <p className="text-sm text-gray-500 mb-4">
+            Optimize transcription settings for your voice and environment.
+          </p>
+
+          {calibrationProgress?.status === "running" ? (
+            <div className="bg-orange-50 rounded-xl p-4">
+              <div className="flex items-center gap-3 mb-3">
+                <svg className="animate-spin h-5 w-5 text-orange-500" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                </svg>
+                <span className="font-medium text-orange-700">
+                  Optimizing... {Math.round(calibrationProgress.percent)}%
+                </span>
+              </div>
+              <div className="w-full bg-orange-200 rounded-full h-2">
+                <div
+                  className="bg-orange-500 h-2 rounded-full transition-all"
+                  style={{ width: `${calibrationProgress.percent}%` }}
+                />
+              </div>
+              <p className="text-sm text-orange-600 mt-2">
+                Testing configuration {calibrationProgress.current_test}/{calibrationProgress.total_tests}
+              </p>
+            </div>
+          ) : calibrationResult?.status === "complete" ? (
+            <div className="bg-green-50 rounded-xl p-4">
+              <div className="flex items-center gap-2 text-green-700 mb-2">
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                </svg>
+                <span className="font-medium">Optimized for your voice</span>
+              </div>
+              {calibrationResult.improvement_percent > 0 && (
+                <p className="text-sm text-green-600">
+                  {calibrationResult.improvement_percent.toFixed(1)}% accuracy improvement detected
+                </p>
+              )}
+              <p className="text-xs text-green-500 mt-1">
+                Calibrated {new Date(calibrationResult.completed_at).toLocaleDateString()}
+              </p>
+            </div>
+          ) : (
+            <div className="bg-gray-50 rounded-xl p-4">
+              <p className="text-sm text-gray-600 mb-3">
+                No calibration data yet. Complete the tutorial to calibrate.
+              </p>
+            </div>
+          )}
+
+          <button
+            onClick={() => {/* TODO: Open recalibration modal */}}
+            className="mt-4 w-full px-4 py-2 bg-gray-100 text-gray-700 rounded-xl font-medium hover:bg-gray-200 transition-colors"
+          >
+            Re-calibrate
+          </button>
+        </div>
 
         {/* Recording Options Section */}
         <div className="bg-white rounded-2xl p-6 shadow-sm">
