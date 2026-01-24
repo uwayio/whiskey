@@ -64,6 +64,44 @@ pub struct OptimalSettings {
     pub entropy_threshold: f32,
 }
 
+/// Configuration to test during calibration
+#[derive(Clone, Debug)]
+struct BenchmarkConfig {
+    noise_reduction_enabled: bool,
+    noise_reduction_strength: f32,
+    entropy_threshold: f32,
+}
+
+impl BenchmarkConfig {
+    fn all_combinations() -> Vec<Self> {
+        let mut configs = Vec::new();
+        let entropy_values = [2.4, 2.8, 3.2];
+        let nr_strengths = [0.3, 0.5, 0.7];
+
+        // NR disabled: test entropy thresholds only (3 configs)
+        for entropy in &entropy_values {
+            configs.push(BenchmarkConfig {
+                noise_reduction_enabled: false,
+                noise_reduction_strength: 0.0,
+                entropy_threshold: *entropy,
+            });
+        }
+
+        // NR enabled: test all combinations (3 strengths × 3 entropy = 9 configs)
+        for strength in &nr_strengths {
+            for entropy in &entropy_values {
+                configs.push(BenchmarkConfig {
+                    noise_reduction_enabled: true,
+                    noise_reduction_strength: *strength,
+                    entropy_threshold: *entropy,
+                });
+            }
+        }
+
+        configs
+    }
+}
+
 /// Calculates Word Error Rate (WER) between expected and actual transcriptions.
 ///
 /// WER is calculated as: Levenshtein distance on words / expected word count
@@ -181,5 +219,11 @@ mod tests {
     fn test_calculate_wer_all_wrong() {
         let wer = calculate_wer("hello world", "foo bar");
         assert_eq!(wer, 1.0);
+    }
+
+    #[test]
+    fn test_benchmark_configs_count() {
+        let configs = BenchmarkConfig::all_combinations();
+        assert_eq!(configs.len(), 12); // 3 + 9 = 12
     }
 }
