@@ -1,0 +1,750 @@
+mod acceleration;
+mod audio;
+mod hotkey;
+mod indicator_window;
+mod model_manager;
+mod output;
+mod settings;
+mod transcription;
+mod ai_enhance;
+mod vad;
+pub mod providers;
+
+#[cfg(test)]
+pub mod recording_test;
+
+use std::sync::{Arc, Mutex as StdMutex};
+use tauri::{Manager, Emitter};
+use tokio::sync::Mutex;
+
+pub use settings::Settings;
+
+pub struct AppState {
+    pub settings: Arc<Mutex<Settings>>,
+    pub is_recording: Arc<StdMutex<bool>>,
+    pub is_stopping: Arc<StdMutex<bool>>, // Prevents concurrent stop operations
+    pub audio_recorder: Arc<StdMutex<Option<audio::AudioRecorder>>>,
+    pub whisper_context: Arc<Mutex<Option<transcription::WhisperContext>>>,
+    /// Selected text captured when recording starts (for prompt mode)
+    pub selected_text: Arc<StdMutex<Option<String>>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            settings: Arc::new(Mutex::new(Settings::default())),
+            is_recording: Arc::new(StdMutex::new(false)),
+            is_stopping: Arc::new(StdMutex::new(false)),
+            audio_recorder: Arc::new(StdMutex::new(None)),
+            whisper_context: Arc::new(Mutex::new(None)),
+            selected_text: Arc::new(StdMutex::new(None)),
+        }
+    }
+}
+
+#[tauri::command]
+async fn is_configured(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let settings = state.settings.lock().await;
+    let whisper_ctx = state.whisper_context.lock().await;
+    Ok(whisper_ctx.is_some() || settings.whisper_model_path().is_some())
+}
+
+#[tauri::command]
+async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
+    let settings = state.settings.lock().await;
+    Ok(settings.clone())
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: tauri::State<'_, AppState>,
+    settings: Settings,
+) -> Result<(), String> {
+    let mut current = state.settings.lock().await;
+    *current = settings.clone();
+    current.save().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn validate_api_key(provider: String, key: String) -> Result<bool, String> {
+    match provider.as_str() {
+        "openai" => providers::openai::validate_key(&key).await,
+        "anthropic" => providers::claude::validate_key(&key).await,
+        _ => Err("Unknown provider".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn download_whisper_model(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    model: String,
+) -> Result<(), String> {
+    let app_clone = app.clone();
+    let model_path = transcription::download_model(&app, &model, move |progress| {
+        let _ = app_clone.emit("download-progress", progress);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Initialize whisper context with the downloaded model
+    let ctx = transcription::WhisperContext::new(&model_path)
+        .map_err(|e| e.to_string())?;
+
+    let mut whisper_ctx = state.whisper_context.lock().await;
+    *whisper_ctx = Some(ctx);
+
+    // Update settings with model path
+    let mut settings = state.settings.lock().await;
+    settings.set_whisper_model_path(model_path);
+    settings.save().map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    println!("[DEBUG] start_recording: command invoked");
+
+    // Set is_recording = true FIRST to prevent race condition with stop_recording
+    {
+        let mut is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
+        if *is_recording {
+            println!("[DEBUG] start_recording: already recording, skipping");
+            return Ok(());
+        }
+        *is_recording = true;
+    }
+
+    // Check for selected text BEFORE recording starts (for prompt mode)
+    // Note: get_selected_text() has a ~100ms delay
+    let selected = match output::get_selected_text() {
+        Ok(text) => {
+            if let Some(ref t) = text {
+                println!("[DEBUG] start_recording: captured selected text ({} chars)", t.len());
+            } else {
+                println!("[DEBUG] start_recording: no text selected");
+            }
+            text
+        }
+        Err(e) => {
+            println!("[DEBUG] start_recording: failed to get selected text: {}", e);
+            None
+        }
+    };
+
+    // Store selected text in state
+    {
+        let mut selected_text = state.selected_text.lock().map_err(|e| e.to_string())?;
+        *selected_text = selected.clone();
+    }
+
+    println!("[DEBUG] start_recording: creating AudioRecorder");
+    let mut recorder = match audio::AudioRecorder::new() {
+        Ok(r) => r,
+        Err(e) => {
+            println!("[DEBUG] start_recording: AudioRecorder::new() failed: {}", e);
+            // Reset is_recording flag on error
+            if let Ok(mut is_recording) = state.is_recording.lock() {
+                *is_recording = false;
+            }
+            return Err(e.to_string());
+        }
+    };
+
+    println!("[DEBUG] start_recording: calling recorder.start()");
+    if let Err(e) = recorder.start() {
+        println!("[DEBUG] start_recording: recorder.start() failed: {}", e);
+        // Reset is_recording flag on error
+        if let Ok(mut is_recording) = state.is_recording.lock() {
+            *is_recording = false;
+        }
+        return Err(e.to_string());
+    }
+
+    {
+        let mut audio_recorder = state.audio_recorder.lock().map_err(|e| e.to_string())?;
+        *audio_recorder = Some(recorder);
+    }
+
+    println!("[DEBUG] start_recording: recording started successfully");
+    // Emit recording state with mode info
+    let mode = if selected.is_some() { "prompt" } else { "transcribe" };
+    let _ = app.emit("recording-state", serde_json::json!({ "recording": true, "mode": mode }));
+
+    // Show floating indicator
+    let indicator_message = if selected.is_some() {
+        "Listening for instruction..."
+    } else {
+        "Listening"
+    };
+    if let Err(e) = indicator_window::show_indicator(&app, "listening", Some(indicator_message)) {
+        println!("[DEBUG] start_recording: failed to show indicator: {}", e);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    println!("[DEBUG] stop_recording: command invoked");
+
+    // Prevent concurrent stop operations
+    {
+        let mut is_stopping = state.is_stopping.lock().map_err(|e| e.to_string())?;
+        if *is_stopping {
+            println!("[DEBUG] stop_recording: already stopping, skipping");
+            return Ok(());
+        }
+        *is_stopping = true;
+    }
+
+    // Clone state for cleanup - we'll reset is_stopping at the end
+    let is_stopping_flag = state.is_stopping.clone();
+
+    // Wait for recorder to be available (handles race condition with start_recording)
+    let mut attempts = 0;
+    let max_attempts = 30; // 30 * 50ms = 1.5 seconds max wait
+
+    let (audio_data, selected_text) = loop {
+        {
+            let is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
+            if !*is_recording {
+                println!("[DEBUG] stop_recording: not recording, skipping");
+                // Reset is_stopping flag before returning
+                if let Ok(mut is_stopping) = is_stopping_flag.lock() {
+                    *is_stopping = false;
+                }
+                return Ok(());
+            }
+        }
+
+        {
+            let mut audio_recorder = state.audio_recorder.lock().map_err(|e| e.to_string())?;
+            if let Some(recorder) = audio_recorder.take() {
+                // Got the recorder, proceed with stopping
+                let mut is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
+                *is_recording = false;
+
+                // Get and clear selected text
+                let mut selected = state.selected_text.lock().map_err(|e| e.to_string())?;
+                let selected_text = selected.take();
+
+                println!("[DEBUG] stop_recording: stopping recorder");
+                let audio = recorder.stop().map_err(|e| {
+                    println!("[DEBUG] stop_recording: recorder.stop() failed: {}", e);
+                    e.to_string()
+                })?;
+
+                break (audio, selected_text);
+            }
+        }
+
+        // Recorder not ready yet, wait a bit
+        attempts += 1;
+        if attempts >= max_attempts {
+            println!("[DEBUG] stop_recording: timeout waiting for recorder");
+            // Reset flags before returning error
+            if let Ok(mut is_recording) = state.is_recording.lock() {
+                *is_recording = false;
+            }
+            if let Ok(mut is_stopping) = is_stopping_flag.lock() {
+                *is_stopping = false;
+            }
+            return Err("Recording setup timed out".to_string());
+        }
+
+        println!("[DEBUG] stop_recording: waiting for recorder (attempt {})", attempts);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+
+    // Apply VAD to filter out non-speech (reduces hallucinations, preserves word edges)
+    let filtered_audio = vad::filter_with_fallback(&audio_data);
+
+    // Check minimum audio duration (Whisper needs at least 1 second = 16000 samples at 16kHz)
+    const MIN_SAMPLES: usize = 16000; // 1 second at 16kHz
+    let final_audio = if filtered_audio.len() < MIN_SAMPLES {
+        println!("[DEBUG] stop_recording: audio too short after VAD ({} samples, need {}), padding with silence",
+                 filtered_audio.len(), MIN_SAMPLES);
+        // Pad with silence to meet minimum requirement
+        let mut padded = filtered_audio;
+        padded.resize(MIN_SAMPLES, 0.0);
+        padded
+    } else {
+        filtered_audio
+    };
+
+    println!("[DEBUG] stop_recording: got {} audio samples", final_audio.len());
+    if let Some(ref text) = selected_text {
+        println!("[DEBUG] stop_recording: prompt mode with {} chars of selected text", text.len());
+    }
+    let _ = app.emit("recording-state", serde_json::json!({ "recording": false, "mode": "transcribe" }));
+
+    // Update indicator to "thinking" state
+    if let Err(e) = indicator_window::set_indicator_state(&app, "thinking", Some("Thinking")) {
+        println!("[DEBUG] stop_recording: failed to update indicator: {}", e);
+    }
+
+    // Process transcription in background
+    let app_clone = app.clone();
+    let settings = state.settings.lock().await.clone();
+    let whisper_ctx = state.whisper_context.clone();
+
+    println!("[DEBUG] stop_recording: spawning transcription task");
+    tokio::spawn(async move {
+        match process_transcription(whisper_ctx, settings, final_audio, selected_text).await {
+            Ok(result) => {
+                let _ = app_clone.emit("transcription-complete", &result);
+                // Show "done" indicator and auto-hide after 1.5 seconds
+                indicator_window::show_done_and_hide(app_clone, Some("Done".to_string()), 1500);
+            }
+            Err(e) => {
+                println!("[DEBUG] stop_recording: transcription failed: {}", e);
+                let _ = app_clone.emit("transcription-error", e.clone());
+                // Show "error" indicator and auto-hide after 3 seconds
+                indicator_window::show_error_and_hide(app_clone, Some(e), 3000);
+            }
+        }
+    });
+
+    // Reset is_stopping flag
+    if let Ok(mut is_stopping) = is_stopping_flag.lock() {
+        *is_stopping = false;
+    }
+
+    Ok(())
+}
+
+/// Test command that simulates recording with synthetic audio.
+/// Generates a 2-second silent audio clip and runs it through transcription.
+#[tauri::command]
+async fn test_transcription(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    println!("[DEBUG] test_transcription: generating synthetic audio...");
+
+    // Generate 2 seconds of near-silent audio at 16kHz (whisper's expected rate)
+    // Adding tiny amount of noise to avoid potential issues with pure silence
+    let sample_rate = 16000;
+    let duration_secs = 2;
+    let num_samples = sample_rate * duration_secs;
+
+    let audio_data: Vec<f32> = (0..num_samples)
+        .map(|i| {
+            // Very quiet noise + faint tone to give whisper something to process
+            let t = i as f32 / sample_rate as f32;
+            let noise = (((i as u64).wrapping_mul(1234567)) % 1000) as f32 / 100000.0 - 0.005;
+            let tone = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.001;
+            noise + tone
+        })
+        .collect();
+
+    println!("[DEBUG] test_transcription: generated {} samples ({} seconds)",
+             audio_data.len(), duration_secs);
+
+    let app_clone = app.clone();
+    let settings = state.settings.lock().await.clone();
+    let whisper_ctx = state.whisper_context.clone();
+
+    // Emit recording state to show UI feedback
+    let _ = app.emit("recording-state", serde_json::json!({ "recording": true, "mode": "transcribe" }));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let _ = app.emit("recording-state", serde_json::json!({ "recording": false, "mode": "transcribe" }));
+
+    println!("[DEBUG] test_transcription: starting transcription...");
+
+    tokio::spawn(async move {
+        match process_transcription(whisper_ctx, settings, audio_data, None).await {
+            Ok(result) => {
+                println!("[DEBUG] test_transcription: succeeded, text: '{}'", result.text);
+                let _ = app_clone.emit("transcription-complete", result);
+            }
+            Err(e) => {
+                println!("[DEBUG] test_transcription: failed: {}", e);
+                let _ = app_clone.emit("transcription-error", e);
+            }
+        }
+    });
+
+    Ok(())
+}
+
+async fn process_transcription(
+    whisper_ctx: Arc<Mutex<Option<transcription::WhisperContext>>>,
+    settings: Settings,
+    audio_data: Vec<f32>,
+    selected_text: Option<String>,
+) -> Result<TranscriptionResult, String> {
+    println!("[DEBUG] process_transcription: starting with {} samples", audio_data.len());
+
+    // Transcribe audio (voice input)
+    let voice_input = {
+        let ctx = whisper_ctx.lock().await;
+        if let Some(ref ctx) = *ctx {
+            println!("[DEBUG] process_transcription: whisper context exists, transcribing with language '{}', beam_size {}...", settings.language, settings.beam_size);
+            ctx.transcribe(&audio_data, &settings.language, settings.beam_size).map_err(|e| {
+                println!("[DEBUG] process_transcription: transcribe() failed: {}", e);
+                e.to_string()
+            })?
+        } else {
+            println!("[DEBUG] process_transcription: whisper context is None!");
+            return Err("Whisper not initialized".to_string());
+        }
+    };
+
+    println!("[DEBUG] process_transcription: voice input: '{}'", voice_input);
+
+    // Determine mode: prompt (with selected text) or regular transcription
+    let (text, enhanced_text, mode) = if let Some(ref selected) = selected_text {
+        // PROMPT MODE: Use voice input as instruction to transform selected text
+        println!("[DEBUG] process_transcription: PROMPT MODE - transforming selected text");
+
+        let transformed = match settings.ai_provider.as_str() {
+            "openai" if !settings.openai_api_key.is_empty() => {
+                println!("[DEBUG] process_transcription: using OpenAI for transformation");
+                match ai_enhance::transform_with_openai(&settings.openai_api_key, selected, &voice_input).await {
+                    Ok(result) => {
+                        println!("[DEBUG] process_transcription: transformation succeeded");
+                        Some(result)
+                    }
+                    Err(e) => {
+                        eprintln!("Text transformation failed: {}", e);
+                        None
+                    }
+                }
+            }
+            "anthropic" if !settings.anthropic_api_key.is_empty() => {
+                println!("[DEBUG] process_transcription: using Claude for transformation");
+                match ai_enhance::transform_with_claude(&settings.anthropic_api_key, selected, &voice_input).await {
+                    Ok(result) => {
+                        println!("[DEBUG] process_transcription: transformation succeeded");
+                        Some(result)
+                    }
+                    Err(e) => {
+                        eprintln!("Text transformation failed: {}", e);
+                        None
+                    }
+                }
+            }
+            _ => {
+                // No AI configured - just return the voice input as-is
+                println!("[DEBUG] process_transcription: no AI configured, returning voice input");
+                None
+            }
+        };
+
+        // In prompt mode, the "text" is the instruction, "enhanced_text" is the transformed result
+        (voice_input.clone(), transformed, "prompt")
+    } else {
+        // TRANSCRIPTION MODE: Regular speech-to-text with optional enhancement
+        println!("[DEBUG] process_transcription: TRANSCRIPTION MODE");
+
+        let enhanced = match settings.ai_provider.as_str() {
+            "openai" if !settings.openai_api_key.is_empty() => {
+                match ai_enhance::enhance_with_openai(&settings.openai_api_key, &voice_input).await {
+                    Ok(enhanced) => Some(enhanced),
+                    Err(e) => {
+                        eprintln!("AI enhancement failed: {}", e);
+                        None
+                    }
+                }
+            }
+            "anthropic" if !settings.anthropic_api_key.is_empty() => {
+                match ai_enhance::enhance_with_claude(&settings.anthropic_api_key, &voice_input).await {
+                    Ok(enhanced) => Some(enhanced),
+                    Err(e) => {
+                        eprintln!("AI enhancement failed: {}", e);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        (voice_input, enhanced, "transcribe")
+    };
+
+    let final_text = enhanced_text.as_ref().unwrap_or(&text);
+    println!("[DEBUG] process_transcription: final output ({} mode): '{}'", mode, final_text);
+
+    // Copy to clipboard and optionally paste
+    if let Err(e) = output::copy_to_clipboard(final_text) {
+        eprintln!("Clipboard error: {}", e);
+    }
+
+    if settings.auto_paste {
+        // Small delay to ensure clipboard is ready
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Err(e) = output::simulate_paste() {
+            eprintln!("Paste simulation error: {}", e);
+        }
+    }
+
+    Ok(TranscriptionResult {
+        text,
+        enhanced_text,
+        mode: mode.to_string(),
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+    })
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct TranscriptionResult {
+    text: String,
+    enhanced_text: Option<String>,
+    mode: String, // "transcribe" or "prompt"
+    timestamp: u64,
+}
+
+// Indicator window commands
+#[tauri::command]
+fn show_status_indicator(app: tauri::AppHandle, state: String, message: Option<String>) -> Result<(), String> {
+    indicator_window::show_indicator(&app, &state, message.as_deref())
+}
+
+#[tauri::command]
+fn hide_status_indicator(app: tauri::AppHandle) -> Result<(), String> {
+    indicator_window::hide_indicator(&app)
+}
+
+#[tauri::command]
+fn set_status_indicator_state(app: tauri::AppHandle, state: String, message: Option<String>) -> Result<(), String> {
+    indicator_window::set_indicator_state(&app, &state, message.as_deref())
+}
+
+// Hotkey management commands
+#[tauri::command]
+fn update_hotkey(app: tauri::AppHandle, new_hotkey: String) -> Result<(), String> {
+    hotkey::update_global_shortcut(&app, &new_hotkey).map_err(|e| e.to_string())
+}
+
+// Acceleration detection commands
+#[tauri::command]
+fn detect_acceleration() -> acceleration::AccelerationInfo {
+    acceleration::detect_acceleration()
+}
+
+#[tauri::command]
+fn get_recommended_model() -> String {
+    let info = acceleration::detect_acceleration();
+    info.recommended_model
+}
+
+#[tauri::command]
+fn get_downloaded_models(app: tauri::AppHandle) -> Result<Vec<model_manager::ModelInfo>, String> {
+    let models_dir = model_manager::get_models_dir(&app).map_err(|e| e.to_string())?;
+    Ok(model_manager::list_models(&models_dir))
+}
+
+#[tauri::command]
+async fn download_model_with_acceleration(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    model: String,
+    include_coreml: bool,
+) -> Result<(), String> {
+    let models_dir = model_manager::get_models_dir(&app).map_err(|e| e.to_string())?;
+
+    let app_clone = app.clone();
+    let progress_callback = move |progress: model_manager::DownloadProgress| {
+        let _ = app_clone.emit("model-download-progress", &progress);
+    };
+
+    let (ggml_path, coreml_path) = if include_coreml {
+        model_manager::download_model_with_coreml(&models_dir, &model, progress_callback)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        let path = model_manager::download_ggml_model(&models_dir, &model, progress_callback)
+            .await
+            .map_err(|e| e.to_string())?;
+        (path, None)
+    };
+
+    // Determine the backend to use
+    let accel_info = acceleration::detect_acceleration();
+    let preferred_backend = if include_coreml && coreml_path.is_some() && accel_info.coreml_available {
+        acceleration::Backend::CoreML
+    } else if accel_info.metal_available {
+        acceleration::Backend::Metal
+    } else {
+        accel_info.recommended_backend
+    };
+
+    // Initialize whisper context with the downloaded model
+    let coreml_path_str = coreml_path.as_ref().map(|p| p.to_string_lossy().to_string());
+    let ctx = transcription::WhisperContext::new_with_backend(
+        &ggml_path.to_string_lossy(),
+        coreml_path_str.as_deref(),
+        preferred_backend,
+    ).map_err(|e| e.to_string())?;
+
+    let mut whisper_ctx = state.whisper_context.lock().await;
+    *whisper_ctx = Some(ctx);
+
+    // Update settings with model paths
+    let mut settings = state.settings.lock().await;
+    settings.set_whisper_model_path(ggml_path.to_string_lossy().to_string());
+    if let Some(coreml) = coreml_path {
+        settings.set_coreml_model_path(coreml.to_string_lossy().to_string());
+        settings.coreml_enabled = true;
+    }
+    settings.save().map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_model_files(app: tauri::AppHandle, model: String) -> Result<(), String> {
+    let models_dir = model_manager::get_models_dir(&app).map_err(|e| e.to_string())?;
+    model_manager::delete_model(&models_dir, &model).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_transcription_info(
+    state: tauri::State<'_, AppState>,
+) -> Result<transcription::TranscriptionInfo, String> {
+    let whisper_ctx = state.whisper_context.lock().await;
+    let settings = state.settings.lock().await;
+
+    if let Some(ref ctx) = *whisper_ctx {
+        Ok(transcription::TranscriptionInfo {
+            backend: format!("{:?}", ctx.backend()),
+            model: settings.whisper_model.clone(),
+            coreml_enabled: settings.coreml_enabled,
+        })
+    } else {
+        Err("Whisper not initialized".to_string())
+    }
+}
+
+#[tauri::command]
+fn check_accessibility_permission() -> bool {
+    hotkey::check_accessibility_permission()
+}
+
+#[tauri::command]
+fn request_accessibility_permission() -> Result<(), String> {
+    hotkey::request_accessibility_permission().map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(AppState::default())
+        .setup(|app| {
+            // Load settings
+            let state: tauri::State<AppState> = app.state();
+            let settings_clone = state.settings.clone();
+            let whisper_ctx_clone = state.whisper_context.clone();
+
+            tauri::async_runtime::spawn(async move {
+                println!("[DEBUG] startup: loading settings...");
+                let mut settings = settings_clone.lock().await;
+                if let Err(e) = settings.load() {
+                    println!("[DEBUG] startup: failed to load settings: {}", e);
+                } else {
+                    println!("[DEBUG] startup: settings loaded successfully");
+                }
+
+                // Try to initialize whisper if model exists
+                println!("[DEBUG] startup: whisper_model_path = {:?}", settings.whisper_model_path());
+                if let Some(model_path) = settings.whisper_model_path() {
+                    let path_exists = std::path::Path::new(&model_path).exists();
+                    println!("[DEBUG] startup: model path '{}' exists: {}", model_path, path_exists);
+                    if path_exists {
+                        println!("[DEBUG] startup: initializing whisper context...");
+
+                        // Detect acceleration and determine backend
+                        let accel_info = acceleration::detect_acceleration();
+                        let coreml_path = settings.coreml_model_path();
+                        let coreml_exists = coreml_path.as_ref()
+                            .map(|p| std::path::Path::new(p).exists())
+                            .unwrap_or(false);
+
+                        let preferred_backend = if settings.coreml_enabled && coreml_exists && accel_info.coreml_available {
+                            acceleration::Backend::CoreML
+                        } else {
+                            accel_info.recommended_backend
+                        };
+
+                        println!("[DEBUG] startup: coreml_enabled = {}, coreml_exists = {}", settings.coreml_enabled, coreml_exists);
+                        println!("[DEBUG] startup: preferred_backend = {:?}", preferred_backend);
+
+                        match transcription::WhisperContext::new_with_backend(
+                            &model_path,
+                            coreml_path.as_deref(),
+                            preferred_backend,
+                        ) {
+                            Ok(ctx) => {
+                                let mut whisper = whisper_ctx_clone.lock().await;
+                                *whisper = Some(ctx);
+                                println!("[DEBUG] startup: whisper context initialized successfully");
+                            }
+                            Err(e) => println!("[DEBUG] startup: failed to load Whisper model: {}", e),
+                        }
+                    }
+                } else {
+                    println!("[DEBUG] startup: no whisper_model_path configured, whisper context will be None");
+                }
+            });
+
+            // Pre-create the indicator window on the main thread
+            // This is required because WebviewWindow creation must happen on the main thread on macOS
+            if let Err(e) = indicator_window::create_indicator_window(app.handle()) {
+                eprintln!("[DEBUG] startup: failed to create indicator window: {}", e);
+            } else {
+                println!("[DEBUG] startup: indicator window created successfully");
+            }
+
+            // Setup global shortcut
+            let app_handle = app.handle().clone();
+            hotkey::setup_global_shortcut(app_handle)?;
+
+            // Open DevTools in debug mode
+            #[cfg(debug_assertions)]
+            if let Some(window) = app.get_webview_window("main") {
+                window.open_devtools();
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            is_configured,
+            get_settings,
+            save_settings,
+            validate_api_key,
+            download_whisper_model,
+            start_recording,
+            stop_recording,
+            test_transcription,
+            show_status_indicator,
+            hide_status_indicator,
+            set_status_indicator_state,
+            update_hotkey,
+            check_accessibility_permission,
+            request_accessibility_permission,
+            detect_acceleration,
+            get_recommended_model,
+            get_downloaded_models,
+            download_model_with_acceleration,
+            delete_model_files,
+            get_transcription_info,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schemas.tauri.app/config/2/capability",
+  "identifier": "default",
+  "description": "Default permissions for the main window",
+  "windows": ["main", "indicator"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:event:allow-listen",
+    "core:event:allow-emit",
+    "shell:allow-open",
+    "store:default",
+    "global-shortcut:default"
+  ]
+}
