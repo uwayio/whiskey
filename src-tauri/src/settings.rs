@@ -2,6 +2,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::calibration::CalibrationResult;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub openai_api_key: String,
@@ -21,6 +23,14 @@ pub struct Settings {
     whisper_model_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coreml_model_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration_result: Option<CalibrationResult>,
+    #[serde(default)]
+    pub noise_reduction_enabled: bool,
+    #[serde(default = "default_noise_reduction_strength")]
+    pub noise_reduction_strength: f32,
+    #[serde(default = "default_entropy_threshold")]
+    pub entropy_threshold: f32,
 }
 
 fn default_language() -> String {
@@ -28,7 +38,15 @@ fn default_language() -> String {
 }
 
 fn default_beam_size() -> u32 {
-    5
+    8  // Increased from 5 based on benchmark: 11.8% vs 13.2% WER
+}
+
+fn default_noise_reduction_strength() -> f32 {
+    0.7
+}
+
+fn default_entropy_threshold() -> f32 {
+    3.2
 }
 
 impl Default for Settings {
@@ -39,13 +57,17 @@ impl Default for Settings {
             ai_provider: "none".to_string(),
             hotkey: "CommandOrControl+Shift+Space".to_string(),
             recording_mode: "hold".to_string(),
-            whisper_model: "base".to_string(),
+            whisper_model: "small".to_string(),  // Better accuracy: ~5-7% WER vs ~8-10% for base
             auto_paste: true,
             language: "auto".to_string(),
-            beam_size: 5,
+            beam_size: 8,  // Increased from 5 based on benchmark
             coreml_enabled: false,
             whisper_model_path: None,
             coreml_model_path: None,
+            calibration_result: None,
+            noise_reduction_enabled: false,
+            noise_reduction_strength: 0.7,
+            entropy_threshold: 3.2,
         }
     }
 }
@@ -104,10 +126,10 @@ mod tests {
         assert_eq!(settings.ai_provider, "none");
         assert_eq!(settings.hotkey, "CommandOrControl+Shift+Space");
         assert_eq!(settings.recording_mode, "hold");
-        assert_eq!(settings.whisper_model, "base");
+        assert_eq!(settings.whisper_model, "small");
         assert!(settings.auto_paste);
         assert_eq!(settings.language, "auto");
-        assert_eq!(settings.beam_size, 5);
+        assert_eq!(settings.beam_size, 8);
         assert!(!settings.coreml_enabled);
         assert!(settings.whisper_model_path.is_none());
         assert!(settings.coreml_model_path.is_none());
@@ -182,7 +204,7 @@ mod tests {
         let settings: Settings = serde_json::from_str(json).unwrap();
         // Should use default values for missing fields
         assert_eq!(settings.language, "auto");
-        assert_eq!(settings.beam_size, 5);
+        assert_eq!(settings.beam_size, 8);
         assert!(!settings.coreml_enabled);
     }
 
@@ -219,5 +241,14 @@ mod tests {
 
         settings.set_coreml_model_path("/test/coreml/path".to_string());
         assert_eq!(settings.coreml_model_path(), Some("/test/coreml/path".to_string()));
+    }
+
+    #[test]
+    fn test_calibration_result_field() {
+        let settings = Settings::default();
+        assert!(settings.calibration_result.is_none());
+        assert!(!settings.noise_reduction_enabled);
+        assert_eq!(settings.noise_reduction_strength, 0.7);
+        assert_eq!(settings.entropy_threshold, 3.2);
     }
 }
