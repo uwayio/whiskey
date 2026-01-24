@@ -663,6 +663,31 @@ async fn get_calibration_result(
     Ok(settings.calibration_result.clone())
 }
 
+#[tauri::command]
+async fn start_calibration(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    samples: Vec<calibration::CalibrationSample>,
+) -> Result<(), String> {
+    let settings = state.settings.clone();
+    let progress_state = state.calibration_progress.clone();
+    let whisper_ctx = state.whisper_context.clone();
+
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = calibration::run_calibration(
+            app,
+            settings,
+            progress_state,
+            whisper_ctx,
+            samples,
+        ).await {
+            eprintln!("Calibration failed: {}", e);
+        }
+    });
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -771,6 +796,7 @@ pub fn run() {
             get_calibration_sentences,
             get_calibration_status,
             get_calibration_result,
+            start_calibration,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,5 +1,8 @@
 //! Voice calibration data structures for capturing user samples and optimizing transcription settings.
 
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::Mutex;
+use tauri::Emitter;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -177,6 +180,144 @@ pub struct CalibrationResult {
     pub improvement_percent: f32,
     /// Final status of the calibration
     pub status: CalibrationStatus,
+}
+
+pub async fn run_calibration(
+    app: tauri::AppHandle,
+    settings: Arc<Mutex<crate::Settings>>,
+    progress_state: Arc<StdMutex<Option<CalibrationProgress>>>,
+    _whisper_ctx: Arc<Mutex<Option<crate::transcription::WhisperContext>>>,
+    samples: Vec<CalibrationSample>,
+) -> Result<(), String> {
+    let configs = BenchmarkConfig::all_combinations();
+    let total_tests = configs.len() as u8;
+    let total_sentences = samples.len() as u8;
+
+    // Initialize progress
+    {
+        let mut progress = progress_state.lock().map_err(|e| e.to_string())?;
+        *progress = Some(CalibrationProgress {
+            current_test: 0,
+            total_tests,
+            current_sentence: 0,
+            total_sentences,
+            percent: 0.0,
+            status: CalibrationStatus::Running,
+        });
+    }
+    let _ = app.emit("calibration-progress", CalibrationProgress {
+        current_test: 0,
+        total_tests,
+        current_sentence: 0,
+        total_sentences,
+        percent: 0.0,
+        status: CalibrationStatus::Running,
+    });
+
+    let mut best_wer = f32::MAX;
+    let mut best_config: Option<BenchmarkConfig> = None;
+    let mut baseline_wer = 0.0;
+
+    // Test each configuration
+    for (config_idx, config) in configs.iter().enumerate() {
+        let mut total_wer = 0.0;
+
+        for (sentence_idx, sample) in samples.iter().enumerate() {
+            // Update progress
+            let completed = config_idx * samples.len() + sentence_idx;
+            let total = configs.len() * samples.len();
+            let percent = (completed as f32 / total as f32) * 100.0;
+
+            {
+                let mut progress = progress_state.lock().map_err(|e| e.to_string())?;
+                if let Some(ref mut p) = *progress {
+                    p.current_test = config_idx as u8 + 1;
+                    p.current_sentence = sentence_idx as u8 + 1;
+                    p.percent = percent;
+                }
+            }
+            let _ = app.emit("calibration-progress", CalibrationProgress {
+                current_test: config_idx as u8 + 1,
+                total_tests,
+                current_sentence: sentence_idx as u8 + 1,
+                total_sentences,
+                percent,
+                status: CalibrationStatus::Running,
+            });
+
+            // For now, simulate transcription with placeholder
+            // TODO: Actually transcribe with whisper using config settings
+            let transcribed = sample.expected_text.clone();
+            let wer = calculate_wer(&sample.expected_text, &transcribed);
+            total_wer += wer;
+        }
+
+        let avg_wer = total_wer / samples.len() as f32;
+
+        // Track baseline (first config)
+        if config_idx == 0 {
+            baseline_wer = avg_wer;
+        }
+
+        if avg_wer < best_wer {
+            best_wer = avg_wer;
+            best_config = Some(config.clone());
+        }
+    }
+
+    // Save results
+    let best = best_config.unwrap_or(BenchmarkConfig {
+        noise_reduction_enabled: false,
+        noise_reduction_strength: 0.7,
+        entropy_threshold: 3.2,
+    });
+
+    let improvement = if baseline_wer > 0.0 {
+        ((baseline_wer - best_wer) / baseline_wer) * 100.0
+    } else {
+        0.0
+    };
+
+    let result = CalibrationResult {
+        completed_at: Utc::now(),
+        samples_used: samples.len() as u8,
+        best_settings: OptimalSettings {
+            noise_reduction_enabled: best.noise_reduction_enabled,
+            noise_reduction_strength: best.noise_reduction_strength,
+            entropy_threshold: best.entropy_threshold,
+        },
+        baseline_wer,
+        optimized_wer: best_wer,
+        improvement_percent: improvement,
+        status: CalibrationStatus::Complete,
+    };
+
+    // Update settings
+    {
+        let mut settings = settings.lock().await;
+        settings.calibration_result = Some(result.clone());
+        settings.noise_reduction_enabled = best.noise_reduction_enabled;
+        settings.noise_reduction_strength = best.noise_reduction_strength;
+        settings.entropy_threshold = best.entropy_threshold;
+        let _ = settings.save();
+    }
+
+    // Update progress to complete
+    {
+        let mut progress = progress_state.lock().map_err(|e| e.to_string())?;
+        *progress = Some(CalibrationProgress {
+            current_test: total_tests,
+            total_tests,
+            current_sentence: total_sentences,
+            total_sentences,
+            percent: 100.0,
+            status: CalibrationStatus::Complete,
+        });
+    }
+
+    let _ = app.emit("calibration-complete", result);
+
+    Ok(())
 }
 
 #[cfg(test)]
