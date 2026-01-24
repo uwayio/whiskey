@@ -8,6 +8,7 @@ mod settings;
 mod transcription;
 mod ai_enhance;
 mod vad;
+pub mod calibration;
 pub mod providers;
 
 #[cfg(test)]

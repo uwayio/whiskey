@@ -34,6 +34,7 @@ whisper-rs = "0.13"
 voice_activity_detector = "0.2"
 anyhow = "1"
 dirs = "5"
+chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 zip = "2"
 
