@@ -28,6 +28,7 @@ pub struct AppState {
     pub whisper_context: Arc<Mutex<Option<transcription::WhisperContext>>>,
     /// Selected text captured when recording starts (for prompt mode)
     pub selected_text: Arc<StdMutex<Option<String>>>,
+    pub calibration_progress: Arc<StdMutex<Option<calibration::CalibrationProgress>>>,
 }
 
 impl Default for AppState {
@@ -39,6 +40,7 @@ impl Default for AppState {
             audio_recorder: Arc::new(StdMutex::new(None)),
             whisper_context: Arc::new(Mutex::new(None)),
             selected_text: Arc::new(StdMutex::new(None)),
+            calibration_progress: Arc::new(StdMutex::new(None)),
         }
     }
 }
@@ -640,6 +642,27 @@ fn request_accessibility_permission() -> Result<(), String> {
     hotkey::request_accessibility_permission().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn get_calibration_sentences() -> Vec<&'static str> {
+    calibration::CALIBRATION_SENTENCES.to_vec()
+}
+
+#[tauri::command]
+async fn get_calibration_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<calibration::CalibrationProgress>, String> {
+    let progress = state.calibration_progress.lock().map_err(|e| e.to_string())?;
+    Ok(progress.clone())
+}
+
+#[tauri::command]
+async fn get_calibration_result(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<calibration::CalibrationResult>, String> {
+    let settings = state.settings.lock().await;
+    Ok(settings.calibration_result.clone())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -745,6 +768,9 @@ pub fn run() {
             download_model_with_acceleration,
             delete_model_files,
             get_transcription_info,
+            get_calibration_sentences,
+            get_calibration_status,
+            get_calibration_result,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
