@@ -64,6 +64,64 @@ pub struct OptimalSettings {
     pub entropy_threshold: f32,
 }
 
+/// Calculates Word Error Rate (WER) between expected and actual transcriptions.
+///
+/// WER is calculated as: Levenshtein distance on words / expected word count
+///
+/// # Arguments
+/// * `expected` - The expected transcription text
+/// * `actual` - The actual transcription text from speech-to-text
+///
+/// # Returns
+/// * `0.0` if both strings are empty or match exactly
+/// * `1.0` if expected is empty but actual is not
+/// * Otherwise, the ratio of word-level Levenshtein distance to expected word count
+pub fn calculate_wer(expected: &str, actual: &str) -> f32 {
+    let expected_lower = expected.to_lowercase();
+    let actual_lower = actual.to_lowercase();
+    let expected_words: Vec<&str> = expected_lower.split_whitespace().collect();
+    let actual_words: Vec<&str> = actual_lower.split_whitespace().collect();
+
+    let m = expected_words.len();
+    let n = actual_words.len();
+
+    // Handle empty strings
+    if m == 0 && n == 0 {
+        return 0.0;
+    }
+    if m == 0 {
+        return 1.0;
+    }
+
+    // Dynamic programming for Levenshtein distance on word arrays
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+
+    // Initialize first column (deletions from expected)
+    for i in 0..=m {
+        dp[i][0] = i;
+    }
+
+    // Initialize first row (insertions to match actual)
+    for j in 0..=n {
+        dp[0][j] = j;
+    }
+
+    // Fill the DP table
+    for i in 1..=m {
+        for j in 1..=n {
+            if expected_words[i - 1] == actual_words[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            } else {
+                dp[i][j] = 1 + dp[i - 1][j - 1] // substitution
+                    .min(dp[i - 1][j])          // deletion
+                    .min(dp[i][j - 1]);         // insertion
+            }
+        }
+    }
+
+    dp[m][n] as f32 / m as f32
+}
+
 /// Results from a completed calibration session.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CalibrationResult {
@@ -105,5 +163,23 @@ mod tests {
         assert!(!settings.noise_reduction_enabled);
         assert_eq!(settings.noise_reduction_strength, 0.0);
         assert_eq!(settings.entropy_threshold, 0.0);
+    }
+
+    #[test]
+    fn test_calculate_wer_perfect() {
+        let wer = calculate_wer("hello world", "hello world");
+        assert_eq!(wer, 0.0);
+    }
+
+    #[test]
+    fn test_calculate_wer_one_error() {
+        let wer = calculate_wer("hello world", "hello there");
+        assert!((wer - 0.5).abs() < 0.01); // 1 error / 2 words = 0.5
+    }
+
+    #[test]
+    fn test_calculate_wer_all_wrong() {
+        let wer = calculate_wer("hello world", "foo bar");
+        assert_eq!(wer, 1.0);
     }
 }
