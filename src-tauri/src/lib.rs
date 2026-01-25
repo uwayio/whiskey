@@ -548,16 +548,25 @@ async fn process_transcription(
         }
     };
 
-    // Apply post-processing (filler word removal, repetition cleanup)
-    let voice_input = text_cleanup::post_process(
+    // Apply post-processing (vocabulary replacements, filler word removal, repetition cleanup)
+    // Get vocabulary entries from enabled categories
+    let vocab_entries: Vec<_> = settings.vocabulary_settings.entries
+        .iter()
+        .filter(|e| settings.vocabulary_settings.enabled_categories.contains(&e.category))
+        .cloned()
+        .collect();
+
+    let voice_input = text_cleanup::post_process_with_vocabulary(
         &raw_voice_input,
         settings.remove_filler_words,
         settings.remove_repetitions,
+        settings.remove_filler_words, // self-corrections tied to filler removal
+        &vocab_entries,
     );
 
-    if settings.remove_filler_words || settings.remove_repetitions {
+    if settings.remove_filler_words || settings.remove_repetitions || !vocab_entries.is_empty() {
         debug!("[recording] process_transcription: raw input: '{}'", raw_voice_input);
-        debug!("[recording] process_transcription: after cleanup: '{}'", voice_input);
+        debug!("[recording] process_transcription: after cleanup: '{}' (vocab entries: {})", voice_input, vocab_entries.len());
     } else {
         debug!("[recording] process_transcription: voice input: '{}'", voice_input);
     }
