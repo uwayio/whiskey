@@ -99,7 +99,7 @@ const tutorialSteps: TutorialStep[] = [
 interface Props {
   onComplete: () => void;
   isRecording: boolean;
-  currentView: "main" | "settings" | "history";
+  currentView: "main" | "settings" | "history" | "vocabulary";
   lastTranscription?: string;
   onStartCalibration?: (samples: CalibrationSample[]) => void;
 }

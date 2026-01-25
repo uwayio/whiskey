@@ -7,8 +7,9 @@ import History from "./components/History";
 import Onboarding from "./components/Onboarding";
 import Sidebar from "./components/Sidebar";
 import Tutorial from "./components/Tutorial";
+import Vocabulary from "./components/Vocabulary";
 
-type View = "main" | "settings" | "history" | "onboarding";
+type View = "main" | "settings" | "history" | "vocabulary" | "onboarding";
 
 const TUTORIAL_COMPLETE_KEY = "whiskey_tutorial_complete";
 const HISTORY_STORAGE_KEY = "whiskey_history";
@@ -219,6 +220,8 @@ function App() {
           <Settings onBack={() => setView("main")} />
         ) : view === "history" ? (
           <History history={history} onBack={() => setView("main")} />
+        ) : view === "vocabulary" ? (
+          <Vocabulary onBack={() => setView("main")} />
         ) : (
           <div className="max-w-4xl mx-auto space-y-6">
             {/* Stats Cards */}
@@ -358,7 +361,7 @@ function App() {
 
             {/* Quick Tips Card */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="bg-gradient-to-br from-purple-50 to-purple-100 rounded-2xl p-6">
+              <div className="bg-gradient-to-br from-purple-50 to-purple-100 rounded-2xl p-6" data-tutorial="prompt-mode-tip">
                 <div className="flex items-start gap-4">
                   <div className="w-12 h-12 bg-white rounded-xl flex items-center justify-center shadow-sm">
                     <svg className="w-6 h-6 text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -426,7 +429,7 @@ function App() {
         <Tutorial
           onComplete={completeTutorial}
           isRecording={isRecording}
-          currentView={view as "main" | "settings" | "history"}
+          currentView={view as "main" | "settings" | "history" | "vocabulary"}
           onStartCalibration={handleStartCalibration}
         />
       )}
