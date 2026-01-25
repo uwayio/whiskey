@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::calibration::CalibrationResult;
 use crate::keychain;
+use crate::vocabulary::{VocabularyEntry, VocabularySettings};
 
 /// Maximum beam size supported by Whisper (whisper_full_with_state max decoders)
 pub const MAX_BEAM_SIZE: u32 = 8;
@@ -56,6 +57,9 @@ pub struct Settings {
     /// Range: 0.5 - 1.0, Default: 0.8
     #[serde(default = "default_segment_filter_threshold")]
     pub segment_filter_threshold: f32,
+    /// New vocabulary system with categories and auto-replacement
+    #[serde(default)]
+    pub vocabulary_settings: VocabularySettings,
 }
 
 fn default_language() -> String {
@@ -102,28 +106,42 @@ impl Default for Settings {
             remove_repetitions: false,
             custom_vocabulary: Vec::new(),
             segment_filter_threshold: 0.8,
+            vocabulary_settings: VocabularySettings::default(),
         }
     }
 }
 
 impl Settings {
     /// Build an initial prompt for Whisper priming
-    /// When custom vocabulary is set, includes those terms
-    /// Otherwise returns a default prompt optimized for dictation accuracy
+    /// Includes terms from enabled vocabulary categories and legacy custom_vocabulary
+    /// Returns a default prompt optimized for dictation accuracy
     pub fn build_initial_prompt(&self) -> Option<String> {
         // Default prompt optimized for dictation quality (from benchmark tests)
         // This helps Whisper produce cleaner, more accurate transcriptions
         const DEFAULT_PROMPT: &str = "This is a clear voice dictation transcription.";
 
-        if self.custom_vocabulary.is_empty() {
-            // Return default prompt even without custom vocabulary
+        // Collect terms from enabled categories in new vocabulary system
+        let vocab_terms: Vec<&str> = self.vocabulary_settings.entries
+            .iter()
+            .filter(|e| self.vocabulary_settings.enabled_categories.contains(&e.category))
+            .map(|e| e.term.as_str())
+            .collect();
+
+        // Also include legacy custom_vocabulary for backwards compatibility
+        let legacy_terms: Vec<&str> = self.custom_vocabulary.iter().map(|s| s.as_str()).collect();
+
+        // Combine all terms
+        let all_terms: Vec<&str> = vocab_terms.into_iter().chain(legacy_terms).collect();
+
+        if all_terms.is_empty() {
+            // Return default prompt even without vocabulary
             // Benchmarks show this improves accuracy
             return Some(DEFAULT_PROMPT.to_string());
         }
 
         // Build a prompt that includes both default priming and vocabulary terms
         // This primes Whisper's language model to expect these words
-        let vocab_list = self.custom_vocabulary.join(", ");
+        let vocab_list = all_terms.join(", ");
         Some(format!(
             "{} This transcript may include these terms: {}.",
             DEFAULT_PROMPT,
@@ -152,6 +170,9 @@ impl Settings {
 
         // Load API keys from Keychain (macOS) or fall back to settings file for migration
         self.load_api_keys_from_keychain();
+
+        // Migrate old vocabulary format if needed
+        self.migrate_vocabulary();
 
         Ok(())
     }
@@ -246,6 +267,22 @@ impl Settings {
 
     pub fn set_coreml_model_path(&mut self, path: String) {
         self.coreml_model_path = Some(path);
+    }
+
+    /// Migrate old custom_vocabulary Vec<String> to new VocabularySettings
+    pub fn migrate_vocabulary(&mut self) {
+        if !self.custom_vocabulary.is_empty() && self.vocabulary_settings.entries.is_empty() {
+            // Migrate old entries to new system
+            for term in &self.custom_vocabulary {
+                self.vocabulary_settings.entries.push(
+                    VocabularyEntry::new(term.clone(), "custom").user_modified()
+                );
+            }
+            // Enable custom category
+            if !self.vocabulary_settings.enabled_categories.contains(&"custom".to_string()) {
+                self.vocabulary_settings.enabled_categories.push("custom".to_string());
+            }
+        }
     }
 }
 
@@ -509,5 +546,100 @@ mod tests {
         let settings: Settings = serde_json::from_str(json).unwrap();
         // Should use default value of 0.8 for missing segment_filter_threshold
         assert!((settings.segment_filter_threshold - 0.8).abs() < 0.01);
+    }
+
+    // --- Vocabulary settings integration tests ---
+
+    #[test]
+    fn test_vocabulary_settings_default() {
+        let settings = Settings::default();
+        assert!(settings.vocabulary_settings.entries.is_empty());
+        assert!(settings.vocabulary_settings.enabled_categories.is_empty());
+    }
+
+    #[test]
+    fn test_migrate_vocabulary() {
+        let mut settings = Settings::default();
+        settings.custom_vocabulary = vec!["OldTerm".to_string(), "AnotherTerm".to_string()];
+
+        settings.migrate_vocabulary();
+
+        assert_eq!(settings.vocabulary_settings.entries.len(), 2);
+        assert!(settings.vocabulary_settings.entries.iter().any(|e| e.term == "OldTerm"));
+        assert!(settings.vocabulary_settings.entries.iter().any(|e| e.term == "AnotherTerm"));
+        assert!(settings.vocabulary_settings.enabled_categories.contains(&"custom".to_string()));
+        // All migrated entries should be marked as user_modified
+        assert!(settings.vocabulary_settings.entries.iter().all(|e| e.is_user_modified));
+    }
+
+    #[test]
+    fn test_migrate_vocabulary_no_double_migrate() {
+        let mut settings = Settings::default();
+        settings.custom_vocabulary = vec!["OldTerm".to_string()];
+
+        // First migration
+        settings.migrate_vocabulary();
+        assert_eq!(settings.vocabulary_settings.entries.len(), 1);
+
+        // Add more to old vocabulary
+        settings.custom_vocabulary.push("NewTerm".to_string());
+
+        // Second migration should NOT add more (entries already exist)
+        settings.migrate_vocabulary();
+        assert_eq!(settings.vocabulary_settings.entries.len(), 1);
+    }
+
+    #[test]
+    fn test_build_initial_prompt_with_vocabulary_settings() {
+        use crate::vocabulary::VocabularyEntry;
+
+        let mut settings = Settings::default();
+        settings.vocabulary_settings.entries = vec![
+            VocabularyEntry::new("TestTerm", "technical"),
+            VocabularyEntry::new("DisabledTerm", "medical"),
+        ];
+        // Only enable technical category
+        settings.vocabulary_settings.enabled_categories = vec!["technical".to_string()];
+
+        let prompt = settings.build_initial_prompt().unwrap();
+        assert!(prompt.contains("TestTerm"));
+        assert!(!prompt.contains("DisabledTerm")); // Not in enabled category
+    }
+
+    #[test]
+    fn test_build_initial_prompt_combines_old_and_new() {
+        use crate::vocabulary::VocabularyEntry;
+
+        let mut settings = Settings::default();
+        // New vocabulary system
+        settings.vocabulary_settings.entries = vec![
+            VocabularyEntry::new("NewTerm", "technical"),
+        ];
+        settings.vocabulary_settings.enabled_categories = vec!["technical".to_string()];
+        // Old legacy vocabulary
+        settings.custom_vocabulary = vec!["LegacyTerm".to_string()];
+
+        let prompt = settings.build_initial_prompt().unwrap();
+        assert!(prompt.contains("NewTerm"));
+        assert!(prompt.contains("LegacyTerm"));
+    }
+
+    #[test]
+    fn test_vocabulary_settings_serialization() {
+        use crate::vocabulary::VocabularyEntry;
+
+        let mut settings = Settings::default();
+        settings.vocabulary_settings.entries = vec![
+            VocabularyEntry::new("API", "technical").with_replacement("API"),
+        ];
+        settings.vocabulary_settings.enabled_categories = vec!["technical".to_string()];
+
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("vocabulary_settings"));
+        assert!(json.contains("API"));
+
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.vocabulary_settings.entries.len(), 1);
+        assert_eq!(restored.vocabulary_settings.entries[0].term, "API");
     }
 }
