@@ -120,43 +120,6 @@ pub fn remove_repetitions(text: &str) -> String {
     result.join(" ")
 }
 
-/// Apply all enabled post-processing to transcribed text
-/// Processing order: self-corrections -> fillers -> repetitions
-pub fn post_process(
-    text: &str,
-    remove_fillers: bool,
-    remove_reps: bool,
-) -> String {
-    post_process_full(text, remove_fillers, remove_reps, remove_fillers)
-}
-
-/// Apply all enabled post-processing with explicit control over each feature
-/// Processing order: self-corrections -> fillers -> repetitions
-/// (Self-corrections are tied to filler removal in the simple API)
-pub fn post_process_full(
-    text: &str,
-    remove_fillers: bool,
-    remove_reps: bool,
-    remove_corrections: bool,
-) -> String {
-    let mut result = text.to_string();
-
-    // Remove self-corrections first (before filler removal might corrupt the pattern)
-    if remove_corrections {
-        result = remove_self_corrections(&result);
-    }
-
-    if remove_fillers {
-        result = remove_filler_words(&result);
-    }
-
-    if remove_reps {
-        result = remove_repetitions(&result);
-    }
-
-    result
-}
-
 /// Apply vocabulary-based auto-replacements to text
 /// - Case-insensitive matching
 /// - Word boundary aware (won't replace "mike" in "microphone")
@@ -281,28 +244,32 @@ mod tests {
     #[test]
     fn test_post_process_both() {
         let text = "So um I I I was like thinking";
-        let result = post_process(text, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, true, false, &empty_vocab);
         assert_eq!(result, "I I was thinking");
     }
 
     #[test]
     fn test_post_process_fillers_only() {
         let text = "Um I I think";
-        let result = post_process(text, true, false);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, false, false, &empty_vocab);
         assert_eq!(result, "I I think");
     }
 
     #[test]
     fn test_post_process_repetitions_only() {
         let text = "Um I I I think";
-        let result = post_process(text, false, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, false, true, false, &empty_vocab);
         assert_eq!(result, "Um I I think");
     }
 
     #[test]
     fn test_post_process_neither() {
         let text = "Um I I think";
-        let result = post_process(text, false, false);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, false, false, false, &empty_vocab);
         assert_eq!(result, "Um I I think");
     }
 
@@ -399,15 +366,17 @@ mod tests {
 
     #[test]
     fn test_post_process_empty() {
-        assert_eq!(post_process("", true, true), "");
-        assert_eq!(post_process("", false, false), "");
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        assert_eq!(post_process_with_vocabulary("", true, true, false, &empty_vocab), "");
+        assert_eq!(post_process_with_vocabulary("", false, false, false, &empty_vocab), "");
     }
 
     #[test]
     fn test_post_process_order_matters() {
         // Filler removal happens first, then repetition cleanup
         let text = "um um um hello";
-        let result = post_process(text, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, true, false, &empty_vocab);
         // After filler removal: "hello" (no repetitions to clean)
         assert_eq!(result, "hello");
     }
@@ -437,7 +406,8 @@ mod tests {
     #[test]
     fn test_real_world_sentence() {
         let input = "So um I was like thinking you know that we should basically actually um go to the store";
-        let result = post_process(input, true, false);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(input, true, false, false, &empty_vocab);
         assert_eq!(result, "I was thinking that we should go to the store");
     }
 
@@ -521,7 +491,8 @@ mod tests {
     fn test_self_correction_in_post_process() {
         // When fillers are enabled, self-corrections should also be handled
         let text = "So um Monday, no wait, Tuesday at 3pm";
-        let result = post_process(text, true, false);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, false, true, &empty_vocab);
         assert_eq!(result, "Tuesday at 3pm");
     }
 
@@ -535,21 +506,22 @@ mod tests {
     }
 
     #[test]
-    fn test_post_process_full_controls() {
+    fn test_post_process_with_vocabulary_controls() {
         let text = "Monday, no wait, Tuesday um at 3pm";
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
 
         // All off
         assert_eq!(
-            post_process_full(text, false, false, false),
+            post_process_with_vocabulary(text, false, false, false, &empty_vocab),
             text
         );
 
         // Only corrections
-        let with_corrections = post_process_full(text, false, false, true);
+        let with_corrections = post_process_with_vocabulary(text, false, false, true, &empty_vocab);
         assert_eq!(with_corrections, "Tuesday um at 3pm");
 
         // Corrections + fillers
-        let with_both = post_process_full(text, true, false, true);
+        let with_both = post_process_with_vocabulary(text, true, false, true, &empty_vocab);
         assert_eq!(with_both, "Tuesday at 3pm");
     }
 
@@ -559,7 +531,8 @@ mod tests {
     fn test_combined_all_three_features() {
         // Test with fillers, repetitions, AND self-corrections all present
         let text = "So um I I I was going to say Monday, no wait, Tuesday";
-        let result = post_process_full(text, true, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, true, true, &empty_vocab);
         // After: corrections removes "...going to say Monday, no wait, " -> "Tuesday"
         // But since correction happens AFTER filler/rep removal, let's trace:
         // 1. Corrections: "So um I I I was going to say Monday, no wait, Tuesday" -> finds "...Monday, no wait," -> removes -> "Tuesday"
@@ -572,7 +545,8 @@ mod tests {
     #[test]
     fn test_combined_fillers_and_repetitions() {
         let text = "I I I um think think think you know it's it's fine";
-        let result = post_process_full(text, true, true, false);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, true, false, &empty_vocab);
         // Fillers removed: "I I I think think think it's it's fine"
         // Repetitions reduced (keep 2): "I I think think it's it's fine"
         assert!(!result.contains("um"));
@@ -585,7 +559,8 @@ mod tests {
     #[test]
     fn test_combined_fillers_and_corrections() {
         let text = "Um like the blue car, sorry, the red car is better";
-        let result = post_process_full(text, true, false, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, false, true, &empty_vocab);
         // Corrections: removes "...blue car, sorry, " -> "the red car is better"
         // Fillers: "the red car is better" (no fillers left)
         assert!(!result.contains("blue"));
@@ -597,7 +572,8 @@ mod tests {
     #[test]
     fn test_combined_repetitions_and_corrections() {
         let text = "The the the meeting is at 2pm, actually, 3pm";
-        let result = post_process_full(text, false, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, false, true, true, &empty_vocab);
         // Corrections: "3pm" (everything before "actually," removed)
         // No fillers to remove, repetitions applied to "3pm" -> "3pm"
         assert_eq!(result.trim(), "3pm");
@@ -607,7 +583,8 @@ mod tests {
     fn test_complex_real_world_dictation() {
         // Simulate a realistic messy dictation with all issues
         let text = "So um I was I was thinking, no wait, I mean, we should basically meet at the the coffee shop at um 3pm, or rather, 4pm tomorrow";
-        let result = post_process_full(text, true, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(text, true, true, true, &empty_vocab);
         // Should clean up to something sensible
         assert!(!result.contains("um "));
         assert!(!result.contains("basically"));
@@ -640,7 +617,8 @@ mod tests {
     fn test_empty_after_all_cleanup() {
         // Text that becomes empty after all cleanup
         let text = "um uh like you know basically";
-        let result = post_process_full(&text, true, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(&text, true, true, true, &empty_vocab);
         // After removing all fillers, might be empty or whitespace
         assert!(result.trim().is_empty() || result.trim().len() < 3);
     }
@@ -649,7 +627,8 @@ mod tests {
     fn test_preserves_meaningful_content() {
         // Ensure meaningful content is preserved through all processing
         let text = "The quarterly report um shows you know strong growth in Q4";
-        let result = post_process_full(&text, true, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(&text, true, true, true, &empty_vocab);
         assert!(result.contains("quarterly report"));
         assert!(result.contains("strong growth"));
         assert!(result.contains("Q4"));
@@ -660,7 +639,8 @@ mod tests {
         // Longer text with multiple cleanup opportunities
         // Using 4+ repetitions since the algorithm reduces to max 2
         let text = "First first first first um I want to say, no wait, I need to mention that the the the project is basically on track. You know we we we have made good progress, actually great progress, and um the team team team is doing well. So so so like in conclusion, or rather, to summarize, we're we're we're on schedule.";
-        let result = post_process_full(&text, true, true, true);
+        let empty_vocab: Vec<VocabularyEntry> = vec![];
+        let result = post_process_with_vocabulary(&text, true, true, true, &empty_vocab);
 
         // Should not have more than 2 repetitions (3+ reduced to 2)
         assert!(!result.contains("first first first"));
