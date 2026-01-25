@@ -15,6 +15,7 @@ describe('Sidebar Component', () => {
 
     expect(screen.getByText('Home')).toBeInTheDocument();
     expect(screen.getByText('History')).toBeInTheDocument();
+    expect(screen.getByText('Vocabulary')).toBeInTheDocument();
   });
 
   it('renders settings button', () => {
@@ -82,6 +83,26 @@ describe('Sidebar Component', () => {
     fireEvent.click(screen.getByText('History'));
 
     expect(mockOnViewChange).toHaveBeenCalledWith('history');
+  });
+
+  it('calls onViewChange when clicking Vocabulary', () => {
+    const mockOnViewChange = vi.fn();
+    render(<Sidebar currentView="main" onViewChange={mockOnViewChange} />);
+
+    fireEvent.click(screen.getByText('Vocabulary'));
+
+    expect(mockOnViewChange).toHaveBeenCalledWith('vocabulary');
+  });
+
+  it('highlights vocabulary when selected', () => {
+    render(<Sidebar currentView="vocabulary" onViewChange={() => {}} />);
+
+    const vocabButton = screen.getByText('Vocabulary').closest('button');
+    expect(vocabButton).toHaveClass('bg-orange-50');
+    expect(vocabButton).toHaveClass('text-orange-600');
+
+    const homeButton = screen.getByText('Home').closest('button');
+    expect(homeButton).not.toHaveClass('bg-orange-50');
   });
 
   it('calls onViewChange when clicking Settings', () => {

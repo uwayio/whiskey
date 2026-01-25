@@ -184,10 +184,18 @@ export default function Vocabulary({ onBack: _onBack }: Props) {
           const count = vocabularySettings.entries.filter((e) => e.category === category).length;
 
           return (
-            <button
+            <div
               key={category}
               onClick={() => setSelectedCategory(category)}
-              className={`p-4 rounded-xl text-left transition-all ${
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setSelectedCategory(category);
+                }
+              }}
+              role="button"
+              tabIndex={0}
+              className={`p-4 rounded-xl text-left transition-all cursor-pointer ${
                 selectedCategory === category
                   ? "bg-orange-50 border-2 border-orange-500"
                   : "bg-white border-2 border-transparent hover:bg-gray-50 shadow-sm"
@@ -218,7 +226,7 @@ export default function Vocabulary({ onBack: _onBack }: Props) {
               <h3 className="font-semibold text-gray-900">{info.name}</h3>
               <p className="text-xs text-gray-500 mt-1">{info.description}</p>
               <p className="text-xs text-gray-400 mt-2">{count} terms</p>
-            </button>
+            </div>
           );
         })}
       </div>
