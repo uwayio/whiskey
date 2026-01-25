@@ -1,19 +1,24 @@
-mod acceleration;
+pub mod acceleration;
 mod audio;
 mod hotkey;
 mod indicator_window;
-mod model_manager;
+pub mod keychain;
+pub mod model_manager;
 mod output;
 mod settings;
 mod transcription;
 mod ai_enhance;
-mod vad;
+mod validation;
+pub mod vad;
+mod text_cleanup;
 pub mod calibration;
 pub mod providers;
+pub mod vocabulary;
 
 #[cfg(test)]
 pub mod recording_test;
 
+use log::{debug, error, warn};
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::{Manager, Emitter};
 use tokio::sync::Mutex;
@@ -71,6 +76,14 @@ async fn save_settings(
 
 #[tauri::command]
 async fn validate_api_key(provider: String, key: String) -> Result<bool, String> {
+    use validator::Validate;
+
+    // Validate inputs before processing
+    let request = validation::ValidateApiKeyRequest::new(provider.clone(), key.clone());
+    if let Err(errors) = request.validate() {
+        return Err(validation::validation_error_to_string(errors));
+    }
+
     match provider.as_str() {
         "openai" => providers::openai::validate_key(&key).await,
         "anthropic" => providers::claude::validate_key(&key).await,
@@ -84,6 +97,14 @@ async fn download_whisper_model(
     state: tauri::State<'_, AppState>,
     model: String,
 ) -> Result<(), String> {
+    use validator::Validate;
+
+    // Validate model name
+    let request = validation::DownloadModelRequest::new(model.clone());
+    if let Err(errors) = request.validate() {
+        return Err(validation::validation_error_to_string(errors));
+    }
+
     let app_clone = app.clone();
     let model_path = transcription::download_model(&app, &model, move |progress| {
         let _ = app_clone.emit("download-progress", progress);
@@ -111,13 +132,13 @@ async fn start_recording(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    println!("[DEBUG] start_recording: command invoked");
+    debug!("[recording] start_recording: command invoked");
 
     // Set is_recording = true FIRST to prevent race condition with stop_recording
     {
         let mut is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
         if *is_recording {
-            println!("[DEBUG] start_recording: already recording, skipping");
+            debug!("[recording] start_recording: already recording, skipping");
             return Ok(());
         }
         *is_recording = true;
@@ -128,14 +149,14 @@ async fn start_recording(
     let selected = match output::get_selected_text() {
         Ok(text) => {
             if let Some(ref t) = text {
-                println!("[DEBUG] start_recording: captured selected text ({} chars)", t.len());
+                debug!("[recording] start_recording: captured selected text ({} chars)", t.len());
             } else {
-                println!("[DEBUG] start_recording: no text selected");
+                debug!("[recording] start_recording: no text selected");
             }
             text
         }
         Err(e) => {
-            println!("[DEBUG] start_recording: failed to get selected text: {}", e);
+            debug!("[recording] start_recording: failed to get selected text: {}", e);
             None
         }
     };
@@ -146,11 +167,11 @@ async fn start_recording(
         *selected_text = selected.clone();
     }
 
-    println!("[DEBUG] start_recording: creating AudioRecorder");
+    debug!("[recording] start_recording: creating AudioRecorder");
     let mut recorder = match audio::AudioRecorder::new() {
         Ok(r) => r,
         Err(e) => {
-            println!("[DEBUG] start_recording: AudioRecorder::new() failed: {}", e);
+            debug!("[recording] start_recording: AudioRecorder::new() failed: {}", e);
             // Reset is_recording flag on error
             if let Ok(mut is_recording) = state.is_recording.lock() {
                 *is_recording = false;
@@ -159,9 +180,9 @@ async fn start_recording(
         }
     };
 
-    println!("[DEBUG] start_recording: calling recorder.start()");
+    debug!("[recording] start_recording: calling recorder.start()");
     if let Err(e) = recorder.start() {
-        println!("[DEBUG] start_recording: recorder.start() failed: {}", e);
+        debug!("[recording] start_recording: recorder.start() failed: {}", e);
         // Reset is_recording flag on error
         if let Ok(mut is_recording) = state.is_recording.lock() {
             *is_recording = false;
@@ -174,7 +195,7 @@ async fn start_recording(
         *audio_recorder = Some(recorder);
     }
 
-    println!("[DEBUG] start_recording: recording started successfully");
+    debug!("[recording] start_recording: recording started successfully");
     // Emit recording state with mode info
     let mode = if selected.is_some() { "prompt" } else { "transcribe" };
     let _ = app.emit("recording-state", serde_json::json!({ "recording": true, "mode": mode }));
@@ -186,10 +207,107 @@ async fn start_recording(
         "Listening"
     };
     if let Err(e) = indicator_window::show_indicator(&app, "listening", Some(indicator_message)) {
-        println!("[DEBUG] start_recording: failed to show indicator: {}", e);
+        debug!("[recording] start_recording: failed to show indicator: {}", e);
     }
 
     Ok(())
+}
+
+/// Stop recording and return raw audio data (for calibration)
+/// Unlike stop_recording, this returns the audio instead of transcribing it
+#[tauri::command]
+async fn stop_recording_for_calibration(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<f32>, String> {
+    debug!("[recording] stop_recording_for_calibration: command invoked");
+
+    // Prevent concurrent stop operations
+    {
+        let mut is_stopping = state.is_stopping.lock().map_err(|e| e.to_string())?;
+        if *is_stopping {
+            debug!("[recording] stop_recording_for_calibration: already stopping, skipping");
+            return Ok(Vec::new());
+        }
+        *is_stopping = true;
+    }
+
+    let is_stopping_flag = state.is_stopping.clone();
+
+    // Wait for recorder to be available
+    let mut attempts = 0;
+    let max_attempts = 30;
+
+    let audio_data = loop {
+        {
+            let is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
+            if !*is_recording {
+                debug!("[recording] stop_recording_for_calibration: not recording, skipping");
+                if let Ok(mut is_stopping) = is_stopping_flag.lock() {
+                    *is_stopping = false;
+                }
+                return Ok(Vec::new());
+            }
+        }
+
+        {
+            let mut audio_recorder = state.audio_recorder.lock().map_err(|e| e.to_string())?;
+            if let Some(recorder) = audio_recorder.take() {
+                let mut is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
+                *is_recording = false;
+
+                // Clear selected text
+                let mut selected = state.selected_text.lock().map_err(|e| e.to_string())?;
+                selected.take();
+
+                debug!("[recording] stop_recording_for_calibration: stopping recorder");
+                let audio = recorder.stop().map_err(|e| {
+                    debug!("[recording] stop_recording_for_calibration: recorder.stop() failed: {}", e);
+                    e.to_string()
+                })?;
+
+                break audio;
+            }
+        }
+
+        attempts += 1;
+        if attempts >= max_attempts {
+            debug!("[recording] stop_recording_for_calibration: timeout waiting for recorder");
+            if let Ok(mut is_recording) = state.is_recording.lock() {
+                *is_recording = false;
+            }
+            if let Ok(mut is_stopping) = is_stopping_flag.lock() {
+                *is_stopping = false;
+            }
+            return Err("Recording setup timed out".to_string());
+        }
+
+        debug!("[recording] stop_recording_for_calibration: waiting for recorder (attempt {})", attempts);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+
+    // Apply VAD to filter out non-speech
+    let filtered_audio = vad::filter_with_fallback(&audio_data);
+
+    // Pad if too short
+    const MIN_SAMPLES: usize = 16000;
+    let final_audio = if filtered_audio.len() < MIN_SAMPLES {
+        let mut padded = filtered_audio;
+        padded.resize(MIN_SAMPLES, 0.0);
+        padded
+    } else {
+        filtered_audio
+    };
+
+    debug!("[recording] stop_recording_for_calibration: returning {} audio samples", final_audio.len());
+    let _ = app.emit("recording-state", serde_json::json!({ "recording": false, "mode": "transcribe" }));
+
+    // Reset is_stopping flag
+    if let Ok(mut is_stopping) = is_stopping_flag.lock() {
+        *is_stopping = false;
+    }
+
+    Ok(final_audio)
 }
 
 #[tauri::command]
@@ -197,13 +315,13 @@ async fn stop_recording(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    println!("[DEBUG] stop_recording: command invoked");
+    debug!("[recording] stop_recording: command invoked");
 
     // Prevent concurrent stop operations
     {
         let mut is_stopping = state.is_stopping.lock().map_err(|e| e.to_string())?;
         if *is_stopping {
-            println!("[DEBUG] stop_recording: already stopping, skipping");
+            debug!("[recording] stop_recording: already stopping, skipping");
             return Ok(());
         }
         *is_stopping = true;
@@ -220,7 +338,7 @@ async fn stop_recording(
         {
             let is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
             if !*is_recording {
-                println!("[DEBUG] stop_recording: not recording, skipping");
+                debug!("[recording] stop_recording: not recording, skipping");
                 // Reset is_stopping flag before returning
                 if let Ok(mut is_stopping) = is_stopping_flag.lock() {
                     *is_stopping = false;
@@ -240,9 +358,9 @@ async fn stop_recording(
                 let mut selected = state.selected_text.lock().map_err(|e| e.to_string())?;
                 let selected_text = selected.take();
 
-                println!("[DEBUG] stop_recording: stopping recorder");
+                debug!("[recording] stop_recording: stopping recorder");
                 let audio = recorder.stop().map_err(|e| {
-                    println!("[DEBUG] stop_recording: recorder.stop() failed: {}", e);
+                    debug!("[recording] stop_recording: recorder.stop() failed: {}", e);
                     e.to_string()
                 })?;
 
@@ -253,7 +371,7 @@ async fn stop_recording(
         // Recorder not ready yet, wait a bit
         attempts += 1;
         if attempts >= max_attempts {
-            println!("[DEBUG] stop_recording: timeout waiting for recorder");
+            debug!("[recording] stop_recording: timeout waiting for recorder");
             // Reset flags before returning error
             if let Ok(mut is_recording) = state.is_recording.lock() {
                 *is_recording = false;
@@ -264,7 +382,7 @@ async fn stop_recording(
             return Err("Recording setup timed out".to_string());
         }
 
-        println!("[DEBUG] stop_recording: waiting for recorder (attempt {})", attempts);
+        debug!("[recording] stop_recording: waiting for recorder (attempt {})", attempts);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
 
@@ -274,7 +392,7 @@ async fn stop_recording(
     // Check minimum audio duration (Whisper needs at least 1 second = 16000 samples at 16kHz)
     const MIN_SAMPLES: usize = 16000; // 1 second at 16kHz
     let final_audio = if filtered_audio.len() < MIN_SAMPLES {
-        println!("[DEBUG] stop_recording: audio too short after VAD ({} samples, need {}), padding with silence",
+        debug!("[recording] stop_recording: audio too short after VAD ({} samples, need {}), padding with silence",
                  filtered_audio.len(), MIN_SAMPLES);
         // Pad with silence to meet minimum requirement
         let mut padded = filtered_audio;
@@ -284,15 +402,15 @@ async fn stop_recording(
         filtered_audio
     };
 
-    println!("[DEBUG] stop_recording: got {} audio samples", final_audio.len());
+    debug!("[recording] stop_recording: got {} audio samples", final_audio.len());
     if let Some(ref text) = selected_text {
-        println!("[DEBUG] stop_recording: prompt mode with {} chars of selected text", text.len());
+        debug!("[recording] stop_recording: prompt mode with {} chars of selected text", text.len());
     }
     let _ = app.emit("recording-state", serde_json::json!({ "recording": false, "mode": "transcribe" }));
 
     // Update indicator to "thinking" state
     if let Err(e) = indicator_window::set_indicator_state(&app, "thinking", Some("Thinking")) {
-        println!("[DEBUG] stop_recording: failed to update indicator: {}", e);
+        debug!("[recording] stop_recording: failed to update indicator: {}", e);
     }
 
     // Process transcription in background
@@ -300,7 +418,7 @@ async fn stop_recording(
     let settings = state.settings.lock().await.clone();
     let whisper_ctx = state.whisper_context.clone();
 
-    println!("[DEBUG] stop_recording: spawning transcription task");
+    debug!("[recording] stop_recording: spawning transcription task");
     tokio::spawn(async move {
         match process_transcription(whisper_ctx, settings, final_audio, selected_text).await {
             Ok(result) => {
@@ -309,7 +427,7 @@ async fn stop_recording(
                 indicator_window::show_done_and_hide(app_clone, Some("Done".to_string()), 1500);
             }
             Err(e) => {
-                println!("[DEBUG] stop_recording: transcription failed: {}", e);
+                debug!("[recording] stop_recording: transcription failed: {}", e);
                 let _ = app_clone.emit("transcription-error", e.clone());
                 // Show "error" indicator and auto-hide after 3 seconds
                 indicator_window::show_error_and_hide(app_clone, Some(e), 3000);
@@ -332,7 +450,7 @@ async fn test_transcription(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    println!("[DEBUG] test_transcription: generating synthetic audio...");
+    debug!("[recording] test_transcription: generating synthetic audio...");
 
     // Generate 2 seconds of near-silent audio at 16kHz (whisper's expected rate)
     // Adding tiny amount of noise to avoid potential issues with pure silence
@@ -350,7 +468,7 @@ async fn test_transcription(
         })
         .collect();
 
-    println!("[DEBUG] test_transcription: generated {} samples ({} seconds)",
+    debug!("[recording] test_transcription: generated {} samples ({} seconds)",
              audio_data.len(), duration_secs);
 
     let app_clone = app.clone();
@@ -362,16 +480,16 @@ async fn test_transcription(
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let _ = app.emit("recording-state", serde_json::json!({ "recording": false, "mode": "transcribe" }));
 
-    println!("[DEBUG] test_transcription: starting transcription...");
+    debug!("[recording] test_transcription: starting transcription...");
 
     tokio::spawn(async move {
         match process_transcription(whisper_ctx, settings, audio_data, None).await {
             Ok(result) => {
-                println!("[DEBUG] test_transcription: succeeded, text: '{}'", result.text);
+                debug!("[recording] test_transcription: succeeded, text: '{}'", result.text);
                 let _ = app_clone.emit("transcription-complete", result);
             }
             Err(e) => {
-                println!("[DEBUG] test_transcription: failed: {}", e);
+                debug!("[recording] test_transcription: failed: {}", e);
                 let _ = app_clone.emit("transcription-error", e);
             }
         }
@@ -386,60 +504,99 @@ async fn process_transcription(
     audio_data: Vec<f32>,
     selected_text: Option<String>,
 ) -> Result<TranscriptionResult, String> {
-    println!("[DEBUG] process_transcription: starting with {} samples", audio_data.len());
+    debug!("[recording] process_transcription: starting with {} samples", audio_data.len());
 
-    // Transcribe audio (voice input)
-    let voice_input = {
+    // Build initial prompt from custom vocabulary (primes Whisper for domain-specific terms)
+    let initial_prompt = settings.build_initial_prompt();
+    if let Some(ref prompt) = initial_prompt {
+        debug!("[recording] process_transcription: using initial prompt: '{}'", prompt);
+    }
+
+    // Transcribe or translate audio (voice input)
+    let raw_voice_input = {
         let ctx = whisper_ctx.lock().await;
         if let Some(ref ctx) = *ctx {
-            println!("[DEBUG] process_transcription: whisper context exists, transcribing with language '{}', beam_size {}...", settings.language, settings.beam_size);
-            ctx.transcribe(&audio_data, &settings.language, settings.beam_size).map_err(|e| {
-                println!("[DEBUG] process_transcription: transcribe() failed: {}", e);
-                e.to_string()
-            })?
+            if settings.translate_to_english {
+                // Translation mode: auto-detect source language, output English
+                debug!("[recording] process_transcription: TRANSLATION MODE - translating to English, beam_size {}...", settings.beam_size);
+                ctx.translate_to_english_full(
+                    &audio_data,
+                    settings.beam_size,
+                    initial_prompt.as_deref(),
+                    settings.segment_filter_threshold,
+                ).map_err(|e| {
+                    debug!("[recording] process_transcription: translate_to_english() failed: {}", e);
+                    e.to_string()
+                })?
+            } else {
+                // Standard transcription mode with optional vocabulary priming
+                debug!("[recording] process_transcription: transcribing with language '{}', beam_size {}...", settings.language, settings.beam_size);
+                ctx.transcribe_full(
+                    &audio_data,
+                    &settings.language,
+                    settings.beam_size,
+                    initial_prompt.as_deref(),
+                    settings.segment_filter_threshold,
+                ).map_err(|e| {
+                    debug!("[recording] process_transcription: transcribe() failed: {}", e);
+                    e.to_string()
+                })?
+            }
         } else {
-            println!("[DEBUG] process_transcription: whisper context is None!");
+            debug!("[recording] process_transcription: whisper context is None!");
             return Err("Whisper not initialized".to_string());
         }
     };
 
-    println!("[DEBUG] process_transcription: voice input: '{}'", voice_input);
+    // Apply post-processing (filler word removal, repetition cleanup)
+    let voice_input = text_cleanup::post_process(
+        &raw_voice_input,
+        settings.remove_filler_words,
+        settings.remove_repetitions,
+    );
+
+    if settings.remove_filler_words || settings.remove_repetitions {
+        debug!("[recording] process_transcription: raw input: '{}'", raw_voice_input);
+        debug!("[recording] process_transcription: after cleanup: '{}'", voice_input);
+    } else {
+        debug!("[recording] process_transcription: voice input: '{}'", voice_input);
+    }
 
     // Determine mode: prompt (with selected text) or regular transcription
     let (text, enhanced_text, mode) = if let Some(ref selected) = selected_text {
         // PROMPT MODE: Use voice input as instruction to transform selected text
-        println!("[DEBUG] process_transcription: PROMPT MODE - transforming selected text");
+        debug!("[recording] process_transcription: PROMPT MODE - transforming selected text");
 
         let transformed = match settings.ai_provider.as_str() {
             "openai" if !settings.openai_api_key.is_empty() => {
-                println!("[DEBUG] process_transcription: using OpenAI for transformation");
+                debug!("[recording] process_transcription: using OpenAI for transformation");
                 match ai_enhance::transform_with_openai(&settings.openai_api_key, selected, &voice_input).await {
                     Ok(result) => {
-                        println!("[DEBUG] process_transcription: transformation succeeded");
+                        debug!("[recording] process_transcription: transformation succeeded");
                         Some(result)
                     }
                     Err(e) => {
-                        eprintln!("Text transformation failed: {}", e);
+                        warn!("Text transformation failed: {}", e);
                         None
                     }
                 }
             }
             "anthropic" if !settings.anthropic_api_key.is_empty() => {
-                println!("[DEBUG] process_transcription: using Claude for transformation");
+                debug!("[recording] process_transcription: using Claude for transformation");
                 match ai_enhance::transform_with_claude(&settings.anthropic_api_key, selected, &voice_input).await {
                     Ok(result) => {
-                        println!("[DEBUG] process_transcription: transformation succeeded");
+                        debug!("[recording] process_transcription: transformation succeeded");
                         Some(result)
                     }
                     Err(e) => {
-                        eprintln!("Text transformation failed: {}", e);
+                        warn!("Text transformation failed: {}", e);
                         None
                     }
                 }
             }
             _ => {
                 // No AI configured - just return the voice input as-is
-                println!("[DEBUG] process_transcription: no AI configured, returning voice input");
+                debug!("[recording] process_transcription: no AI configured, returning voice input");
                 None
             }
         };
@@ -448,14 +605,14 @@ async fn process_transcription(
         (voice_input.clone(), transformed, "prompt")
     } else {
         // TRANSCRIPTION MODE: Regular speech-to-text with optional enhancement
-        println!("[DEBUG] process_transcription: TRANSCRIPTION MODE");
+        debug!("[recording] process_transcription: TRANSCRIPTION MODE");
 
         let enhanced = match settings.ai_provider.as_str() {
             "openai" if !settings.openai_api_key.is_empty() => {
                 match ai_enhance::enhance_with_openai(&settings.openai_api_key, &voice_input).await {
                     Ok(enhanced) => Some(enhanced),
                     Err(e) => {
-                        eprintln!("AI enhancement failed: {}", e);
+                        warn!("AI enhancement failed: {}", e);
                         None
                     }
                 }
@@ -464,7 +621,7 @@ async fn process_transcription(
                 match ai_enhance::enhance_with_claude(&settings.anthropic_api_key, &voice_input).await {
                     Ok(enhanced) => Some(enhanced),
                     Err(e) => {
-                        eprintln!("AI enhancement failed: {}", e);
+                        warn!("AI enhancement failed: {}", e);
                         None
                     }
                 }
@@ -476,18 +633,18 @@ async fn process_transcription(
     };
 
     let final_text = enhanced_text.as_ref().unwrap_or(&text);
-    println!("[DEBUG] process_transcription: final output ({} mode): '{}'", mode, final_text);
+    debug!("[recording] process_transcription: final output ({} mode): '{}'", mode, final_text);
 
     // Copy to clipboard and optionally paste
     if let Err(e) = output::copy_to_clipboard(final_text) {
-        eprintln!("Clipboard error: {}", e);
+        warn!("Clipboard error: {}", e);
     }
 
     if settings.auto_paste {
         // Small delay to ensure clipboard is ready
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         if let Err(e) = output::simulate_paste() {
-            eprintln!("Paste simulation error: {}", e);
+            warn!("Paste simulation error: {}", e);
         }
     }
 
@@ -513,6 +670,13 @@ pub struct TranscriptionResult {
 // Indicator window commands
 #[tauri::command]
 fn show_status_indicator(app: tauri::AppHandle, state: String, message: Option<String>) -> Result<(), String> {
+    use validator::Validate;
+
+    let request = validation::IndicatorStateRequest::new(state.clone(), message.clone());
+    if let Err(errors) = request.validate() {
+        return Err(validation::validation_error_to_string(errors));
+    }
+
     indicator_window::show_indicator(&app, &state, message.as_deref())
 }
 
@@ -523,12 +687,26 @@ fn hide_status_indicator(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn set_status_indicator_state(app: tauri::AppHandle, state: String, message: Option<String>) -> Result<(), String> {
+    use validator::Validate;
+
+    let request = validation::IndicatorStateRequest::new(state.clone(), message.clone());
+    if let Err(errors) = request.validate() {
+        return Err(validation::validation_error_to_string(errors));
+    }
+
     indicator_window::set_indicator_state(&app, &state, message.as_deref())
 }
 
 // Hotkey management commands
 #[tauri::command]
 fn update_hotkey(app: tauri::AppHandle, new_hotkey: String) -> Result<(), String> {
+    use validator::Validate;
+
+    let request = validation::UpdateHotkeyRequest::new(new_hotkey.clone());
+    if let Err(errors) = request.validate() {
+        return Err(validation::validation_error_to_string(errors));
+    }
+
     hotkey::update_global_shortcut(&app, &new_hotkey).map_err(|e| e.to_string())
 }
 
@@ -557,6 +735,14 @@ async fn download_model_with_acceleration(
     model: String,
     include_coreml: bool,
 ) -> Result<(), String> {
+    use validator::Validate;
+
+    // Validate model name
+    let request = validation::DownloadModelRequest::new(model.clone());
+    if let Err(errors) = request.validate() {
+        return Err(validation::validation_error_to_string(errors));
+    }
+
     let models_dir = model_manager::get_models_dir(&app).map_err(|e| e.to_string())?;
 
     let app_clone = app.clone();
@@ -633,6 +819,11 @@ async fn get_transcription_info(
 }
 
 #[tauri::command]
+fn get_audio_device_info() -> Result<audio::AudioDeviceInfo, String> {
+    audio::get_audio_device_info().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn check_accessibility_permission() -> bool {
     hotkey::check_accessibility_permission()
 }
@@ -681,7 +872,7 @@ async fn start_calibration(
             whisper_ctx,
             samples,
         ).await {
-            eprintln!("Calibration failed: {}", e);
+            error!("Calibration failed: {}", e);
         }
     });
 
@@ -690,6 +881,11 @@ async fn start_calibration(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initialize logger - only in debug builds to avoid leaking info in production
+    #[cfg(debug_assertions)]
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("whiskey=debug"))
+        .init();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_store::Builder::default().build())
@@ -702,21 +898,21 @@ pub fn run() {
             let whisper_ctx_clone = state.whisper_context.clone();
 
             tauri::async_runtime::spawn(async move {
-                println!("[DEBUG] startup: loading settings...");
+                debug!("[recording] startup: loading settings...");
                 let mut settings = settings_clone.lock().await;
                 if let Err(e) = settings.load() {
-                    println!("[DEBUG] startup: failed to load settings: {}", e);
+                    debug!("[recording] startup: failed to load settings: {}", e);
                 } else {
-                    println!("[DEBUG] startup: settings loaded successfully");
+                    debug!("[recording] startup: settings loaded successfully");
                 }
 
                 // Try to initialize whisper if model exists
-                println!("[DEBUG] startup: whisper_model_path = {:?}", settings.whisper_model_path());
+                debug!("[recording] startup: whisper_model_path = {:?}", settings.whisper_model_path());
                 if let Some(model_path) = settings.whisper_model_path() {
                     let path_exists = std::path::Path::new(&model_path).exists();
-                    println!("[DEBUG] startup: model path '{}' exists: {}", model_path, path_exists);
+                    debug!("[recording] startup: model path '{}' exists: {}", model_path, path_exists);
                     if path_exists {
-                        println!("[DEBUG] startup: initializing whisper context...");
+                        debug!("[recording] startup: initializing whisper context...");
 
                         // Detect acceleration and determine backend
                         let accel_info = acceleration::detect_acceleration();
@@ -731,8 +927,8 @@ pub fn run() {
                             accel_info.recommended_backend
                         };
 
-                        println!("[DEBUG] startup: coreml_enabled = {}, coreml_exists = {}", settings.coreml_enabled, coreml_exists);
-                        println!("[DEBUG] startup: preferred_backend = {:?}", preferred_backend);
+                        debug!("[recording] startup: coreml_enabled = {}, coreml_exists = {}", settings.coreml_enabled, coreml_exists);
+                        debug!("[recording] startup: preferred_backend = {:?}", preferred_backend);
 
                         match transcription::WhisperContext::new_with_backend(
                             &model_path,
@@ -742,22 +938,22 @@ pub fn run() {
                             Ok(ctx) => {
                                 let mut whisper = whisper_ctx_clone.lock().await;
                                 *whisper = Some(ctx);
-                                println!("[DEBUG] startup: whisper context initialized successfully");
+                                debug!("[recording] startup: whisper context initialized successfully");
                             }
-                            Err(e) => println!("[DEBUG] startup: failed to load Whisper model: {}", e),
+                            Err(e) => debug!("[recording] startup: failed to load Whisper model: {}", e),
                         }
                     }
                 } else {
-                    println!("[DEBUG] startup: no whisper_model_path configured, whisper context will be None");
+                    debug!("[recording] startup: no whisper_model_path configured, whisper context will be None");
                 }
             });
 
             // Pre-create the indicator window on the main thread
             // This is required because WebviewWindow creation must happen on the main thread on macOS
             if let Err(e) = indicator_window::create_indicator_window(app.handle()) {
-                eprintln!("[DEBUG] startup: failed to create indicator window: {}", e);
+                error!("Failed to create indicator window: {}", e);
             } else {
-                println!("[DEBUG] startup: indicator window created successfully");
+                debug!("Indicator window created successfully");
             }
 
             // Setup global shortcut
@@ -780,6 +976,7 @@ pub fn run() {
             download_whisper_model,
             start_recording,
             stop_recording,
+            stop_recording_for_calibration,
             test_transcription,
             show_status_indicator,
             hide_status_indicator,
@@ -793,6 +990,7 @@ pub fn run() {
             download_model_with_acceleration,
             delete_model_files,
             get_transcription_info,
+            get_audio_device_info,
             get_calibration_sentences,
             get_calibration_status,
             get_calibration_result,
