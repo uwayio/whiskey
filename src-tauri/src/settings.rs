@@ -1,12 +1,21 @@
 use anyhow::Result;
+use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::calibration::CalibrationResult;
+use crate::keychain;
+
+/// Maximum beam size supported by Whisper (whisper_full_with_state max decoders)
+pub const MAX_BEAM_SIZE: u32 = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
+    /// API keys are stored in Keychain on macOS, not in the JSON file
+    /// These fields are kept in memory but not serialized to disk
+    #[serde(skip_serializing, default)]
     pub openai_api_key: String,
+    #[serde(skip_serializing, default)]
     pub anthropic_api_key: String,
     pub ai_provider: String,
     pub hotkey: String,
@@ -31,6 +40,22 @@ pub struct Settings {
     pub noise_reduction_strength: f32,
     #[serde(default = "default_entropy_threshold")]
     pub entropy_threshold: f32,
+    #[serde(default)]
+    pub translate_to_english: bool,
+    #[serde(default)]
+    pub remove_filler_words: bool,
+    #[serde(default)]
+    pub remove_repetitions: bool,
+    /// Custom vocabulary/terms to prime Whisper for better recognition
+    /// Users can add domain-specific words, names, technical terms
+    #[serde(default)]
+    pub custom_vocabulary: Vec<String>,
+    /// Segment filter threshold - segments with no_speech_probability above this are filtered out
+    /// Higher values = more aggressive filtering (may remove quiet speech)
+    /// Lower values = less filtering (may include noise/silence)
+    /// Range: 0.5 - 1.0, Default: 0.8
+    #[serde(default = "default_segment_filter_threshold")]
+    pub segment_filter_threshold: f32,
 }
 
 fn default_language() -> String {
@@ -38,7 +63,7 @@ fn default_language() -> String {
 }
 
 fn default_beam_size() -> u32 {
-    8  // Increased from 5 based on benchmark: 11.8% vs 13.2% WER
+    8  // Maximum supported by Whisper (whisper_full_with_state max decoders = 8)
 }
 
 fn default_noise_reduction_strength() -> f32 {
@@ -49,6 +74,10 @@ fn default_entropy_threshold() -> f32 {
     3.2
 }
 
+fn default_segment_filter_threshold() -> f32 {
+    0.8  // Filter segments with >80% probability of no speech
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -57,10 +86,10 @@ impl Default for Settings {
             ai_provider: "none".to_string(),
             hotkey: "CommandOrControl+Shift+Space".to_string(),
             recording_mode: "hold".to_string(),
-            whisper_model: "small".to_string(),  // Better accuracy: ~5-7% WER vs ~8-10% for base
+            whisper_model: "medium".to_string(),  // Recommended: good accuracy with reasonable speed
             auto_paste: true,
             language: "auto".to_string(),
-            beam_size: 8,  // Increased from 5 based on benchmark
+            beam_size: 8,  // Maximum supported by Whisper
             coreml_enabled: false,
             whisper_model_path: None,
             coreml_model_path: None,
@@ -68,11 +97,40 @@ impl Default for Settings {
             noise_reduction_enabled: false,
             noise_reduction_strength: 0.7,
             entropy_threshold: 3.2,
+            translate_to_english: false,
+            remove_filler_words: false,
+            remove_repetitions: false,
+            custom_vocabulary: Vec::new(),
+            segment_filter_threshold: 0.8,
         }
     }
 }
 
 impl Settings {
+    /// Build an initial prompt for Whisper priming
+    /// When custom vocabulary is set, includes those terms
+    /// Otherwise returns a default prompt optimized for dictation accuracy
+    pub fn build_initial_prompt(&self) -> Option<String> {
+        // Default prompt optimized for dictation quality (from benchmark tests)
+        // This helps Whisper produce cleaner, more accurate transcriptions
+        const DEFAULT_PROMPT: &str = "This is a clear voice dictation transcription.";
+
+        if self.custom_vocabulary.is_empty() {
+            // Return default prompt even without custom vocabulary
+            // Benchmarks show this improves accuracy
+            return Some(DEFAULT_PROMPT.to_string());
+        }
+
+        // Build a prompt that includes both default priming and vocabulary terms
+        // This primes Whisper's language model to expect these words
+        let vocab_list = self.custom_vocabulary.join(", ");
+        Some(format!(
+            "{} This transcript may include these terms: {}.",
+            DEFAULT_PROMPT,
+            vocab_list
+        ))
+    }
+
     fn config_path() -> Result<PathBuf> {
         let config_dir = dirs::config_dir()
             .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?;
@@ -86,15 +144,92 @@ impl Settings {
         if path.exists() {
             let content = std::fs::read_to_string(&path)?;
             *self = serde_json::from_str(&content)?;
+            // Validate and clamp beam_size to Whisper's maximum
+            if self.beam_size > MAX_BEAM_SIZE {
+                self.beam_size = MAX_BEAM_SIZE;
+            }
         }
+
+        // Load API keys from Keychain (macOS) or fall back to settings file for migration
+        self.load_api_keys_from_keychain();
+
         Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
+        // Save API keys to Keychain (they won't be serialized to JSON)
+        self.save_api_keys_to_keychain();
+
         let path = Self::config_path()?;
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(path, content)?;
         Ok(())
+    }
+
+    /// Load API keys from macOS Keychain
+    fn load_api_keys_from_keychain(&mut self) {
+        if !keychain::is_available() {
+            debug!("Keychain not available, API keys will not be persisted securely");
+            return;
+        }
+
+        // Load OpenAI key
+        match keychain::get_api_key("openai") {
+            Ok(Some(key)) => {
+                debug!("Loaded OpenAI API key from Keychain");
+                self.openai_api_key = key;
+            }
+            Ok(None) => {
+                debug!("No OpenAI API key in Keychain");
+            }
+            Err(e) => {
+                warn!("Failed to load OpenAI API key from Keychain: {}", e);
+            }
+        }
+
+        // Load Anthropic key
+        match keychain::get_api_key("anthropic") {
+            Ok(Some(key)) => {
+                debug!("Loaded Anthropic API key from Keychain");
+                self.anthropic_api_key = key;
+            }
+            Ok(None) => {
+                debug!("No Anthropic API key in Keychain");
+            }
+            Err(e) => {
+                warn!("Failed to load Anthropic API key from Keychain: {}", e);
+            }
+        }
+    }
+
+    /// Save API keys to macOS Keychain
+    fn save_api_keys_to_keychain(&self) {
+        if !keychain::is_available() {
+            debug!("Keychain not available, API keys will not be persisted securely");
+            return;
+        }
+
+        // Save or delete OpenAI key
+        if self.openai_api_key.is_empty() {
+            if let Err(e) = keychain::delete_api_key("openai") {
+                warn!("Failed to delete OpenAI API key from Keychain: {}", e);
+            }
+        } else if let Err(e) = keychain::store_api_key("openai", &self.openai_api_key) {
+            warn!("Failed to store OpenAI API key in Keychain: {}", e);
+        } else {
+            debug!("Stored OpenAI API key in Keychain");
+        }
+
+        // Save or delete Anthropic key
+        if self.anthropic_api_key.is_empty() {
+            if let Err(e) = keychain::delete_api_key("anthropic") {
+                warn!("Failed to delete Anthropic API key from Keychain: {}", e);
+            }
+        } else if let Err(e) = keychain::store_api_key("anthropic", &self.anthropic_api_key) {
+            warn!("Failed to store Anthropic API key in Keychain: {}", e);
+        } else {
+            debug!("Stored Anthropic API key in Keychain");
+        }
     }
 
     pub fn whisper_model_path(&self) -> Option<String> {
@@ -126,7 +261,7 @@ mod tests {
         assert_eq!(settings.ai_provider, "none");
         assert_eq!(settings.hotkey, "CommandOrControl+Shift+Space");
         assert_eq!(settings.recording_mode, "hold");
-        assert_eq!(settings.whisper_model, "small");
+        assert_eq!(settings.whisper_model, "medium");
         assert!(settings.auto_paste);
         assert_eq!(settings.language, "auto");
         assert_eq!(settings.beam_size, 8);
@@ -141,11 +276,14 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
 
         // Verify key fields are present
-        assert!(json.contains("\"openai_api_key\""));
         assert!(json.contains("\"hotkey\""));
         assert!(json.contains("\"language\""));
         assert!(json.contains("\"auto_paste\""));
         assert!(json.contains("\"coreml_enabled\""));
+
+        // API keys should NOT be serialized (stored in Keychain instead)
+        assert!(!json.contains("openai_api_key"));
+        assert!(!json.contains("anthropic_api_key"));
 
         // whisper_model_path and coreml_model_path should be skipped when None
         assert!(!json.contains("whisper_model_path"));
@@ -211,7 +349,7 @@ mod tests {
     #[test]
     fn test_roundtrip_serialization() {
         let mut original = Settings::default();
-        original.openai_api_key = "test-key".to_string();
+        // Note: API keys are NOT serialized to JSON (stored in Keychain)
         original.language = "en".to_string();
         original.hotkey = "Ctrl+Shift+R".to_string();
         original.set_whisper_model_path("/models/whisper.bin".to_string());
@@ -219,10 +357,27 @@ mod tests {
         let json = serde_json::to_string(&original).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
 
-        assert_eq!(original.openai_api_key, restored.openai_api_key);
+        // API keys won't roundtrip through JSON (they use Keychain)
+        assert_eq!(restored.openai_api_key, ""); // defaults to empty
         assert_eq!(original.language, restored.language);
         assert_eq!(original.hotkey, restored.hotkey);
         assert_eq!(original.whisper_model_path(), restored.whisper_model_path());
+    }
+
+    #[test]
+    fn test_api_keys_not_in_json() {
+        // Verify that API keys are NEVER written to JSON (security requirement)
+        let mut settings = Settings::default();
+        settings.openai_api_key = "sk-secret-key-12345".to_string();
+        settings.anthropic_api_key = "sk-ant-secret-key".to_string();
+
+        let json = serde_json::to_string(&settings).unwrap();
+
+        // API keys must not appear in serialized JSON
+        assert!(!json.contains("sk-secret"));
+        assert!(!json.contains("sk-ant"));
+        assert!(!json.contains("openai_api_key"));
+        assert!(!json.contains("anthropic_api_key"));
     }
 
     #[test]
@@ -250,5 +405,109 @@ mod tests {
         assert!(!settings.noise_reduction_enabled);
         assert_eq!(settings.noise_reduction_strength, 0.7);
         assert_eq!(settings.entropy_threshold, 3.2);
+    }
+
+    #[test]
+    fn test_custom_vocabulary_default() {
+        let settings = Settings::default();
+        assert!(settings.custom_vocabulary.is_empty());
+    }
+
+    #[test]
+    fn test_build_initial_prompt_default() {
+        let settings = Settings::default();
+        // Now always returns a default prompt even without vocabulary
+        let prompt = settings.build_initial_prompt();
+        assert!(prompt.is_some());
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains("dictation"));
+    }
+
+    #[test]
+    fn test_build_initial_prompt_with_vocab() {
+        let mut settings = Settings::default();
+        settings.custom_vocabulary = vec![
+            "Kubernetes".to_string(),
+            "PostgreSQL".to_string(),
+            "OAuth".to_string(),
+        ];
+
+        let prompt = settings.build_initial_prompt();
+        assert!(prompt.is_some());
+        let prompt = prompt.unwrap();
+        // Should contain default prompt AND vocabulary
+        assert!(prompt.contains("dictation"));
+        assert!(prompt.contains("Kubernetes"));
+        assert!(prompt.contains("PostgreSQL"));
+        assert!(prompt.contains("OAuth"));
+    }
+
+    #[test]
+    fn test_custom_vocabulary_serialization() {
+        let mut settings = Settings::default();
+        settings.custom_vocabulary = vec!["API".to_string(), "JSON".to_string()];
+
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("custom_vocabulary"));
+        assert!(json.contains("API"));
+        assert!(json.contains("JSON"));
+
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.custom_vocabulary, vec!["API".to_string(), "JSON".to_string()]);
+    }
+
+    #[test]
+    fn test_deserialize_without_custom_vocabulary() {
+        // Old settings format without custom_vocabulary field
+        let json = r#"{
+            "openai_api_key": "",
+            "anthropic_api_key": "",
+            "ai_provider": "none",
+            "hotkey": "CommandOrControl+Shift+Space",
+            "recording_mode": "hold",
+            "whisper_model": "small",
+            "auto_paste": true
+        }"#;
+
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        // Should use default empty vector for missing custom_vocabulary
+        assert!(settings.custom_vocabulary.is_empty());
+    }
+
+    #[test]
+    fn test_segment_filter_threshold_default() {
+        let settings = Settings::default();
+        assert!((settings.segment_filter_threshold - 0.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_segment_filter_threshold_serialization() {
+        let mut settings = Settings::default();
+        settings.segment_filter_threshold = 0.9;
+
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("segment_filter_threshold"));
+        assert!(json.contains("0.9"));
+
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!((restored.segment_filter_threshold - 0.9).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_deserialize_without_segment_filter_threshold() {
+        // Old settings format without segment_filter_threshold field
+        let json = r#"{
+            "openai_api_key": "",
+            "anthropic_api_key": "",
+            "ai_provider": "none",
+            "hotkey": "CommandOrControl+Shift+Space",
+            "recording_mode": "hold",
+            "whisper_model": "small",
+            "auto_paste": true
+        }"#;
+
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        // Should use default value of 0.8 for missing segment_filter_threshold
+        assert!((settings.segment_filter_threshold - 0.8).abs() < 0.01);
     }
 }

@@ -13,6 +13,9 @@ interface SettingsData {
   language: "auto" | "en" | "zh";
   beam_size: number;
   coreml_enabled: boolean;
+  translate_to_english: boolean;
+  remove_filler_words: boolean;
+  remove_repetitions: boolean;
 }
 
 interface AccelerationInfo {
@@ -51,6 +54,13 @@ interface TranscriptionInfo {
   coreml_enabled: boolean;
 }
 
+interface AudioDeviceInfo {
+  name: string;
+  is_bluetooth: boolean;
+  sample_rate: number;
+  channels: number;
+}
+
 interface CalibrationResult {
   completed_at: string;
   samples_used: number;
@@ -72,6 +82,12 @@ interface CalibrationProgress {
   total_sentences: number;
   percent: number;
   status: "pending" | "running" | "complete" | "failed";
+}
+
+interface CalibrationSample {
+  sentence_id: number;
+  expected_text: string;
+  audio_samples: number[];
 }
 
 interface Props {
@@ -96,6 +112,21 @@ function formatHotkeyForDisplay(hotkey: string): string {
     .replace(/\+/g, " + ");
 }
 
+// Model labels with speed/accuracy descriptions
+const MODEL_LABELS: Record<string, { label: string; description: string }> = {
+  tiny: { label: "Tiny", description: "Fastest • Quick notes" },
+  base: { label: "Base", description: "Fast • Casual dictation" },
+  small: { label: "Small", description: "Balanced • General use" },
+  medium: { label: "Medium", description: "Accurate • Recommended" },
+  large: { label: "Large", description: "Most Accurate • Slower" },
+};
+
+const CALIBRATION_SENTENCES = [
+  "The quick brown fox jumps over the lazy dog.",
+  "Please call Stella and ask her to bring these things.",
+  "She sells seashells by the seashore.",
+];
+
 export default function Settings({ onBack: _onBack }: Props) {
   const [settings, setSettings] = useState<SettingsData>({
     openai_api_key: "",
@@ -108,6 +139,9 @@ export default function Settings({ onBack: _onBack }: Props) {
     language: "auto",
     beam_size: 5,
     coreml_enabled: false,
+    translate_to_english: false,
+    remove_filler_words: false,
+    remove_repetitions: false,
   });
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState("");
@@ -118,8 +152,16 @@ export default function Settings({ onBack: _onBack }: Props) {
   const [accelerationInfo, setAccelerationInfo] = useState<AccelerationInfo | null>(null);
   const [downloadedModels, setDownloadedModels] = useState<ModelInfo[]>([]);
   const [transcriptionInfo, setTranscriptionInfo] = useState<TranscriptionInfo | null>(null);
+  const [audioDeviceInfo, setAudioDeviceInfo] = useState<AudioDeviceInfo | null>(null);
   const [calibrationResult, setCalibrationResult] = useState<CalibrationResult | null>(null);
   const [calibrationProgress, setCalibrationProgress] = useState<CalibrationProgress | null>(null);
+
+  // Re-calibration modal state
+  const [showRecalibrationModal, setShowRecalibrationModal] = useState(false);
+  const [recalibrationStep, setRecalibrationStep] = useState(0);
+  const [recalibrationSamples, setRecalibrationSamples] = useState<CalibrationSample[]>([]);
+  const [isRecordingCalibration, setIsRecordingCalibration] = useState(false);
+  const [isProcessingAudio, setIsProcessingAudio] = useState(false);
 
   useEffect(() => {
     loadSettings();
@@ -127,6 +169,7 @@ export default function Settings({ onBack: _onBack }: Props) {
     loadAccelerationInfo();
     loadDownloadedModels();
     loadTranscriptionInfo();
+    loadAudioDeviceInfo();
     loadCalibrationResult();
 
     // Listen for download progress updates (legacy)
@@ -210,6 +253,15 @@ export default function Settings({ onBack: _onBack }: Props) {
     }
   }
 
+  async function loadAudioDeviceInfo() {
+    try {
+      const info = await invoke<AudioDeviceInfo>("get_audio_device_info");
+      setAudioDeviceInfo(info);
+    } catch (e) {
+      console.log("Audio device info not available:", e);
+    }
+  }
+
   async function loadCalibrationResult() {
     try {
       const result = await invoke<CalibrationResult | null>("get_calibration_result");
@@ -288,6 +340,76 @@ export default function Settings({ onBack: _onBack }: Props) {
     } finally {
       setIsDownloadingModel(false);
       setDownloadProgress(null);
+    }
+  }
+
+  // Re-calibration handlers
+  async function openRecalibrationModal() {
+    setShowRecalibrationModal(true);
+    setRecalibrationStep(0);
+    setRecalibrationSamples([]);
+    setIsRecordingCalibration(false);
+    setIsProcessingAudio(false);
+  }
+
+  function closeRecalibrationModal() {
+    setShowRecalibrationModal(false);
+    setRecalibrationStep(0);
+    setRecalibrationSamples([]);
+    setIsRecordingCalibration(false);
+    setIsProcessingAudio(false);
+  }
+
+  async function handleStartRecalibrationRecording() {
+    if (isRecordingCalibration || isProcessingAudio) return;
+
+    try {
+      console.log("[Settings] Starting recalibration recording");
+      setIsRecordingCalibration(true);
+      await invoke("start_recording");
+    } catch (e) {
+      console.error("[Settings] Failed to start recording:", e);
+      setIsRecordingCalibration(false);
+    }
+  }
+
+  async function handleStopRecalibrationRecording() {
+    if (!isRecordingCalibration || isProcessingAudio) return;
+
+    try {
+      console.log("[Settings] Stopping recalibration recording");
+      setIsRecordingCalibration(false);
+      setIsProcessingAudio(true);
+
+      const audioSamples = await invoke<number[]>("stop_recording_for_calibration");
+
+      if (audioSamples && audioSamples.length > 0) {
+        console.log(`[Settings] Collected ${audioSamples.length} audio samples`);
+        const sample: CalibrationSample = {
+          sentence_id: recalibrationStep,
+          expected_text: CALIBRATION_SENTENCES[recalibrationStep],
+          audio_samples: audioSamples,
+        };
+
+        const updatedSamples = [...recalibrationSamples, sample];
+        setRecalibrationSamples(updatedSamples);
+
+        // Move to next step or complete
+        if (recalibrationStep < CALIBRATION_SENTENCES.length - 1) {
+          setRecalibrationStep(recalibrationStep + 1);
+        } else {
+          // All samples collected, start calibration
+          console.log(`[Settings] Starting calibration with ${updatedSamples.length} samples`);
+          await invoke("start_calibration", { samples: updatedSamples });
+          closeRecalibrationModal();
+        }
+      } else {
+        console.warn("[Settings] No audio samples collected");
+      }
+    } catch (e) {
+      console.error("[Settings] Failed to stop recording:", e);
+    } finally {
+      setIsProcessingAudio(false);
     }
   }
 
@@ -509,59 +631,65 @@ export default function Settings({ onBack: _onBack }: Props) {
           <div className="space-y-4">
             <div className="grid grid-cols-3 gap-3">
               {[
-                { id: "tiny", name: "Tiny", size: "75 MB", speed: "Fastest", accuracy: "Basic" },
-                { id: "base", name: "Base", size: "142 MB", speed: "Fast", accuracy: "Good" },
-                { id: "small", name: "Small", size: "466 MB", speed: "Medium", accuracy: "Better" },
-              ].map((model) => (
-                <button
-                  key={model.id}
-                  onClick={() =>
-                    setSettings({
-                      ...settings,
-                      whisper_model: model.id as SettingsData["whisper_model"],
-                    })
-                  }
-                  className={`p-4 rounded-xl text-left transition-all ${
-                    settings.whisper_model === model.id
-                      ? "bg-orange-50 border-2 border-orange-500"
-                      : "bg-gray-50 border-2 border-transparent hover:bg-gray-100"
-                  }`}
-                >
-                  <div className="font-semibold text-gray-900">{model.name}</div>
-                  <div className="text-xs text-gray-500 mt-1">{model.size}</div>
-                  <div className="text-xs text-gray-400">{model.accuracy}</div>
-                </button>
-              ))}
+                { id: "tiny", size: "75 MB" },
+                { id: "base", size: "142 MB" },
+                { id: "small", size: "466 MB" },
+              ].map((model) => {
+                const labelInfo = MODEL_LABELS[model.id];
+                return (
+                  <button
+                    key={model.id}
+                    onClick={() =>
+                      setSettings({
+                        ...settings,
+                        whisper_model: model.id as SettingsData["whisper_model"],
+                      })
+                    }
+                    className={`p-4 rounded-xl text-left transition-all ${
+                      settings.whisper_model === model.id
+                        ? "bg-orange-50 border-2 border-orange-500"
+                        : "bg-gray-50 border-2 border-transparent hover:bg-gray-100"
+                    }`}
+                  >
+                    <div className="font-semibold text-gray-900">{labelInfo.label}</div>
+                    <div className="text-xs text-gray-500 mt-1">{model.size}</div>
+                    <div className="text-xs text-gray-400">{labelInfo.description}</div>
+                  </button>
+                );
+              })}
             </div>
             <div className="grid grid-cols-2 gap-3">
               {[
-                { id: "medium", name: "Medium", size: "1.5 GB", speed: "Slower", accuracy: "Very Good", recommended: false },
-                { id: "large", name: "Large v3", size: "3 GB", speed: "Slowest", accuracy: "Best", recommended: true },
-              ].map((model) => (
-                <button
-                  key={model.id}
-                  onClick={() =>
-                    setSettings({
-                      ...settings,
-                      whisper_model: model.id as SettingsData["whisper_model"],
-                    })
-                  }
-                  className={`p-4 rounded-xl text-left transition-all ${
-                    settings.whisper_model === model.id
-                      ? "bg-orange-50 border-2 border-orange-500"
-                      : "bg-gray-50 border-2 border-transparent hover:bg-gray-100"
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-gray-900">{model.name}</span>
-                    {model.recommended && (
-                      <span className="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded-full">Best</span>
-                    )}
-                  </div>
-                  <div className="text-xs text-gray-500 mt-1">{model.size}</div>
-                  <div className="text-xs text-gray-400">{model.accuracy} accuracy</div>
-                </button>
-              ))}
+                { id: "medium", size: "1.5 GB", recommended: true },
+                { id: "large", size: "3 GB", recommended: false },
+              ].map((model) => {
+                const labelInfo = MODEL_LABELS[model.id];
+                return (
+                  <button
+                    key={model.id}
+                    onClick={() =>
+                      setSettings({
+                        ...settings,
+                        whisper_model: model.id as SettingsData["whisper_model"],
+                      })
+                    }
+                    className={`p-4 rounded-xl text-left transition-all ${
+                      settings.whisper_model === model.id
+                        ? "bg-orange-50 border-2 border-orange-500"
+                        : "bg-gray-50 border-2 border-transparent hover:bg-gray-100"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-gray-900">{labelInfo.label}</span>
+                      {model.recommended && (
+                        <span className="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded-full">Recommended</span>
+                      )}
+                    </div>
+                    <div className="text-xs text-gray-500 mt-1">{model.size}</div>
+                    <div className="text-xs text-gray-400">{labelInfo.description}</div>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Download buttons */}
@@ -846,8 +974,9 @@ export default function Settings({ onBack: _onBack }: Props) {
           )}
 
           <button
-            onClick={() => {/* TODO: Open recalibration modal */}}
-            className="mt-4 w-full px-4 py-2 bg-gray-100 text-gray-700 rounded-xl font-medium hover:bg-gray-200 transition-colors"
+            onClick={openRecalibrationModal}
+            disabled={calibrationProgress?.status === "running"}
+            className="mt-4 w-full px-4 py-2 bg-gray-100 text-gray-700 rounded-xl font-medium hover:bg-gray-200 disabled:opacity-50 transition-colors"
           >
             Re-calibrate
           </button>
@@ -858,6 +987,33 @@ export default function Settings({ onBack: _onBack }: Props) {
           <h2 className="text-lg font-semibold text-gray-900 mb-4">Recording</h2>
 
           <div className="space-y-4">
+            {/* Audio Device Info */}
+            {audioDeviceInfo && (
+              <div className="bg-gray-50 rounded-xl p-4 mb-4">
+                <div className="flex items-center gap-2 mb-2">
+                  {audioDeviceInfo.is_bluetooth ? (
+                    <svg className="w-5 h-5 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.14 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
+                    </svg>
+                  ) : (
+                    <svg className="w-5 h-5 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                    </svg>
+                  )}
+                  <span className="font-medium text-gray-900">{audioDeviceInfo.name}</span>
+                </div>
+                <div className="flex items-center gap-4 text-sm text-gray-500">
+                  <span>{audioDeviceInfo.sample_rate / 1000}kHz</span>
+                  <span>{audioDeviceInfo.channels === 1 ? "Mono" : "Stereo"}</span>
+                  {audioDeviceInfo.is_bluetooth && (
+                    <span className="px-2 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs font-medium">
+                      Bluetooth
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">
                 Recording Mode
@@ -966,6 +1122,85 @@ export default function Settings({ onBack: _onBack }: Props) {
           </div>
         </div>
 
+        {/* Speech Processing Section */}
+        <div className="bg-white rounded-2xl p-6 shadow-sm">
+          <h2 className="text-lg font-semibold text-gray-900 mb-4">Speech Processing</h2>
+
+          <div className="space-y-4">
+            {/* Translation Mode */}
+            <div className="flex items-center justify-between py-3">
+              <div>
+                <div className="font-medium text-gray-900">Translate to English</div>
+                <div className="text-sm text-gray-500">
+                  Auto-detect language and translate to English
+                </div>
+              </div>
+              <button
+                onClick={() =>
+                  setSettings({ ...settings, translate_to_english: !settings.translate_to_english })
+                }
+                className={`relative w-12 h-7 rounded-full transition-colors ${
+                  settings.translate_to_english ? "bg-orange-500" : "bg-gray-200"
+                }`}
+              >
+                <span
+                  className={`absolute top-1 w-5 h-5 bg-white rounded-full shadow transition-transform ${
+                    settings.translate_to_english ? "left-6" : "left-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Filler Word Removal */}
+            <div className="flex items-center justify-between py-3 border-t border-gray-100">
+              <div>
+                <div className="font-medium text-gray-900">Remove Filler Words</div>
+                <div className="text-sm text-gray-500">
+                  Remove "um", "uh", "like", "you know"
+                </div>
+              </div>
+              <button
+                onClick={() =>
+                  setSettings({ ...settings, remove_filler_words: !settings.remove_filler_words })
+                }
+                className={`relative w-12 h-7 rounded-full transition-colors ${
+                  settings.remove_filler_words ? "bg-orange-500" : "bg-gray-200"
+                }`}
+              >
+                <span
+                  className={`absolute top-1 w-5 h-5 bg-white rounded-full shadow transition-transform ${
+                    settings.remove_filler_words ? "left-6" : "left-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Repetition Cleanup */}
+            <div className="flex items-center justify-between py-3 border-t border-gray-100">
+              <div>
+                <div className="font-medium text-gray-900">Clean Up Repetitions</div>
+                <div className="text-sm text-gray-500">
+                  Remove stutters like "I I I" to "I"
+                </div>
+              </div>
+              <button
+                onClick={() =>
+                  setSettings({ ...settings, remove_repetitions: !settings.remove_repetitions })
+                }
+                className={`relative w-12 h-7 rounded-full transition-colors ${
+                  settings.remove_repetitions ? "bg-orange-500" : "bg-gray-200"
+                }`}
+              >
+                <span
+                  className={`absolute top-1 w-5 h-5 bg-white rounded-full shadow transition-transform ${
+                    settings.remove_repetitions ? "left-6" : "left-1"
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+
         {/* Message Toast */}
         {message && (
           <div
@@ -990,6 +1225,108 @@ export default function Settings({ onBack: _onBack }: Props) {
           {isSaving ? "Saving..." : "Save Settings"}
         </button>
       </div>
+
+      {/* Re-calibration Modal */}
+      {showRecalibrationModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center">
+          {/* Backdrop */}
+          <div
+            className="absolute inset-0 bg-black/50"
+            onClick={closeRecalibrationModal}
+          />
+
+          {/* Modal Content */}
+          <div className="relative bg-white rounded-2xl shadow-2xl p-6 max-w-md w-full mx-4">
+            {/* Progress dots */}
+            <div className="flex items-center gap-1.5 mb-4">
+              {CALIBRATION_SENTENCES.map((_, index) => (
+                <div
+                  key={index}
+                  className={`h-1.5 rounded-full transition-all ${
+                    index === recalibrationStep
+                      ? "w-6 bg-orange-500"
+                      : index < recalibrationStep
+                      ? "w-1.5 bg-orange-300"
+                      : "w-1.5 bg-gray-200"
+                  }`}
+                />
+              ))}
+            </div>
+
+            {/* Content */}
+            <h3 className="text-lg font-semibold text-gray-900 mb-2">
+              Voice Calibration ({recalibrationStep + 1}/{CALIBRATION_SENTENCES.length})
+            </h3>
+            <p className="text-gray-600 text-sm mb-4">
+              Hold the button and read this sentence aloud:
+            </p>
+
+            {/* Sentence to read */}
+            <div className="p-4 bg-orange-50 rounded-xl border-2 border-orange-200 mb-4">
+              <p className="text-lg font-medium text-gray-900 italic">
+                "{CALIBRATION_SENTENCES[recalibrationStep]}"
+              </p>
+            </div>
+
+            {/* Record button */}
+            <div className="flex justify-center mb-4">
+              <button
+                onMouseDown={handleStartRecalibrationRecording}
+                onMouseUp={handleStopRecalibrationRecording}
+                onMouseLeave={handleStopRecalibrationRecording}
+                onTouchStart={handleStartRecalibrationRecording}
+                onTouchEnd={handleStopRecalibrationRecording}
+                disabled={isProcessingAudio}
+                className={`w-20 h-20 rounded-full transition-all duration-200 flex items-center justify-center ${
+                  isRecordingCalibration
+                    ? "bg-red-500 scale-110 shadow-lg shadow-red-500/30"
+                    : isProcessingAudio
+                    ? "bg-blue-400 cursor-wait"
+                    : "bg-gradient-to-br from-orange-400 to-orange-500 hover:from-orange-500 hover:to-orange-600 hover:scale-105 shadow-lg shadow-orange-500/20"
+                }`}
+              >
+                {isProcessingAudio ? (
+                  <svg className="w-8 h-8 text-white animate-spin" fill="none" viewBox="0 0 24 24">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                  </svg>
+                ) : (
+                  <svg className="w-8 h-8 text-white" fill="currentColor" viewBox="0 0 24 24">
+                    <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" />
+                    <path d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
+                  </svg>
+                )}
+              </button>
+            </div>
+
+            {!isRecordingCalibration && !isProcessingAudio && (
+              <p className="text-center text-sm text-gray-500">
+                Hold to record
+              </p>
+            )}
+            {isRecordingCalibration && (
+              <p className="text-center text-sm text-red-500 animate-pulse">
+                Recording... Release when done
+              </p>
+            )}
+            {isProcessingAudio && (
+              <p className="text-center text-sm text-blue-500">
+                Processing audio...
+              </p>
+            )}
+
+            {/* Cancel button */}
+            <div className="flex justify-end mt-4">
+              <button
+                onClick={closeRecalibrationModal}
+                className="text-sm text-gray-400 hover:text-gray-600 transition-colors"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

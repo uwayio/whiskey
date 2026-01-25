@@ -97,7 +97,7 @@ describe('Settings Component', () => {
       expect(screen.getByText('Base')).toBeInTheDocument();
       expect(screen.getByText('Small')).toBeInTheDocument();
       expect(screen.getByText('Medium')).toBeInTheDocument();
-      expect(screen.getByText('Large v3')).toBeInTheDocument();
+      expect(screen.getByText('Large')).toBeInTheDocument();
     });
   });
 
