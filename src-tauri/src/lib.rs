@@ -879,6 +879,77 @@ async fn start_calibration(
     Ok(())
 }
 
+// --- Vocabulary management commands ---
+
+#[tauri::command]
+async fn get_vocabulary_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<vocabulary::VocabularySettings, String> {
+    let settings = state.settings.lock().await;
+    Ok(settings.vocabulary_settings.clone())
+}
+
+#[tauri::command]
+async fn save_vocabulary_settings(
+    state: tauri::State<'_, AppState>,
+    vocabulary_settings: vocabulary::VocabularySettings,
+) -> Result<(), String> {
+    let mut settings = state.settings.lock().await;
+    settings.vocabulary_settings = vocabulary_settings;
+    settings.save().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn add_vocabulary_entry(
+    state: tauri::State<'_, AppState>,
+    entry: vocabulary::VocabularyEntry,
+) -> Result<(), String> {
+    let mut settings = state.settings.lock().await;
+    settings.vocabulary_settings.entries.push(entry);
+    settings.save().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_vocabulary_entry(
+    state: tauri::State<'_, AppState>,
+    term: String,
+) -> Result<(), String> {
+    let mut settings = state.settings.lock().await;
+    settings.vocabulary_settings.entries.retain(|e| e.term != term);
+    settings.save().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_vocabulary_category(
+    state: tauri::State<'_, AppState>,
+    category: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = state.settings.lock().await;
+    if enabled {
+        if !settings.vocabulary_settings.enabled_categories.contains(&category) {
+            settings.vocabulary_settings.enabled_categories.push(category);
+        }
+    } else {
+        settings.vocabulary_settings.enabled_categories.retain(|c| c != &category);
+    }
+    settings.save().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_vocabulary_categories() -> Vec<&'static str> {
+    vocabulary::CATEGORIES.to_vec()
+}
+
+#[tauri::command]
+fn get_preset_vocabulary(category: String) -> Vec<vocabulary::VocabularyEntry> {
+    vocabulary::get_preset_terms(&category)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialize logger - only in debug builds to avoid leaking info in production
@@ -995,6 +1066,14 @@ pub fn run() {
             get_calibration_status,
             get_calibration_result,
             start_calibration,
+            // Vocabulary commands
+            get_vocabulary_settings,
+            save_vocabulary_settings,
+            add_vocabulary_entry,
+            remove_vocabulary_entry,
+            toggle_vocabulary_category,
+            get_vocabulary_categories,
+            get_preset_vocabulary,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
