@@ -60,6 +60,10 @@ pub struct Settings {
     /// New vocabulary system with categories and auto-replacement
     #[serde(default)]
     pub vocabulary_settings: VocabularySettings,
+    /// Pause media players (Apple Music, Spotify) during recording
+    /// This prevents background audio from interfering with voice transcription
+    #[serde(default)]
+    pub pause_media_during_recording: bool,
 }
 
 fn default_language() -> String {
@@ -107,6 +111,7 @@ impl Default for Settings {
             custom_vocabulary: Vec::new(),
             segment_filter_threshold: 0.8,
             vocabulary_settings: VocabularySettings::default(),
+            pause_media_during_recording: false,
         }
     }
 }
@@ -305,6 +310,7 @@ mod tests {
         assert!(!settings.coreml_enabled);
         assert!(settings.whisper_model_path.is_none());
         assert!(settings.coreml_model_path.is_none());
+        assert!(!settings.pause_media_during_recording);
     }
 
     #[test]
@@ -641,5 +647,45 @@ mod tests {
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.vocabulary_settings.entries.len(), 1);
         assert_eq!(restored.vocabulary_settings.entries[0].term, "API");
+    }
+
+    // --- pause_media_during_recording tests ---
+
+    #[test]
+    fn test_pause_media_during_recording_default() {
+        let settings = Settings::default();
+        // Feature is opt-in, disabled by default
+        assert!(!settings.pause_media_during_recording);
+    }
+
+    #[test]
+    fn test_pause_media_during_recording_serialization() {
+        let mut settings = Settings::default();
+        settings.pause_media_during_recording = true;
+
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("pause_media_during_recording"));
+        assert!(json.contains("true"));
+
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.pause_media_during_recording);
+    }
+
+    #[test]
+    fn test_deserialize_without_pause_media_during_recording() {
+        // Old settings format without pause_media_during_recording field
+        let json = r#"{
+            "openai_api_key": "",
+            "anthropic_api_key": "",
+            "ai_provider": "none",
+            "hotkey": "CommandOrControl+Shift+Space",
+            "recording_mode": "hold",
+            "whisper_model": "small",
+            "auto_paste": true
+        }"#;
+
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        // Should use default value of false for missing pause_media_during_recording
+        assert!(!settings.pause_media_during_recording);
     }
 }

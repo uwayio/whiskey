@@ -3,6 +3,7 @@ mod audio;
 mod hotkey;
 mod indicator_window;
 pub mod keychain;
+mod media_control;
 pub mod model_manager;
 mod output;
 mod settings;
@@ -34,6 +35,8 @@ pub struct AppState {
     /// Selected text captured when recording starts (for prompt mode)
     pub selected_text: Arc<StdMutex<Option<String>>>,
     pub calibration_progress: Arc<StdMutex<Option<calibration::CalibrationProgress>>>,
+    /// Tracks which media players were paused when recording started
+    pub paused_media: Arc<StdMutex<Option<media_control::PausedMedia>>>,
 }
 
 impl Default for AppState {
@@ -46,7 +49,20 @@ impl Default for AppState {
             whisper_context: Arc::new(Mutex::new(None)),
             selected_text: Arc::new(StdMutex::new(None)),
             calibration_progress: Arc::new(StdMutex::new(None)),
+            paused_media: Arc::new(StdMutex::new(None)),
         }
+    }
+}
+
+/// Helper function to resume any paused media players and clear the paused state.
+/// Used in error paths and when recording stops to ensure media is always resumed.
+fn resume_and_clear_paused_media(state: &AppState) {
+    if let Ok(mut paused_media) = state.paused_media.lock() {
+        if let Some(ref paused) = *paused_media {
+            debug!("[recording] resuming paused media players");
+            media_control::resume_media_players(paused);
+        }
+        *paused_media = None;
     }
 }
 
@@ -167,6 +183,18 @@ async fn start_recording(
         *selected_text = selected.clone();
     }
 
+    // Pause media players if setting is enabled
+    {
+        let settings = state.settings.lock().await;
+        if settings.pause_media_during_recording {
+            debug!("[recording] start_recording: pausing media players");
+            let paused = media_control::pause_media_players();
+            if let Ok(mut paused_media) = state.paused_media.lock() {
+                *paused_media = Some(paused);
+            }
+        }
+    }
+
     debug!("[recording] start_recording: creating AudioRecorder");
     let mut recorder = match audio::AudioRecorder::new() {
         Ok(r) => r,
@@ -176,6 +204,8 @@ async fn start_recording(
             if let Ok(mut is_recording) = state.is_recording.lock() {
                 *is_recording = false;
             }
+            // Resume any media that was paused before the error
+            resume_and_clear_paused_media(&state);
             return Err(e.to_string());
         }
     };
@@ -187,6 +217,8 @@ async fn start_recording(
         if let Ok(mut is_recording) = state.is_recording.lock() {
             *is_recording = false;
         }
+        // Resume any media that was paused before the error
+        resume_and_clear_paused_media(&state);
         return Err(e.to_string());
     }
 
@@ -279,12 +311,17 @@ async fn stop_recording_for_calibration(
             if let Ok(mut is_stopping) = is_stopping_flag.lock() {
                 *is_stopping = false;
             }
+            // Resume any media that was paused before timeout
+            resume_and_clear_paused_media(&state);
             return Err("Recording setup timed out".to_string());
         }
 
         debug!("[recording] stop_recording_for_calibration: waiting for recorder (attempt {})", attempts);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
+
+    // Resume media players that were paused when recording started
+    resume_and_clear_paused_media(&state);
 
     // Apply VAD to filter out non-speech
     let filtered_audio = vad::filter_with_fallback(&audio_data);
@@ -379,12 +416,17 @@ async fn stop_recording(
             if let Ok(mut is_stopping) = is_stopping_flag.lock() {
                 *is_stopping = false;
             }
+            // Resume any media that was paused before timeout
+            resume_and_clear_paused_media(&state);
             return Err("Recording setup timed out".to_string());
         }
 
         debug!("[recording] stop_recording: waiting for recorder (attempt {})", attempts);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
+
+    // Resume media players that were paused when recording started
+    resume_and_clear_paused_media(&state);
 
     // Apply VAD to filter out non-speech (reduces hallucinations, preserves word edges)
     let filtered_audio = vad::filter_with_fallback(&audio_data);
