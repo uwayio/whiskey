@@ -3,8 +3,12 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+use crate::settings::{is_valid_hotkey, DEFAULT_HOTKEY, FALLBACK_HOTKEY};
+
 // Store the current registered shortcut so we can unregister it when changing
 static CURRENT_SHORTCUT: Mutex<Option<Shortcut>> = Mutex::new(None);
+// Store the active hotkey string for reference
+static ACTIVE_HOTKEY: Mutex<Option<String>> = Mutex::new(None);
 
 /// Parse a hotkey string like "CommandOrControl+Shift+Space" into a Shortcut
 pub fn parse_hotkey(hotkey: &str) -> Result<Shortcut> {
@@ -120,8 +124,32 @@ pub fn setup_global_shortcut(app: AppHandle) -> Result<()> {
     setup_global_shortcut_with_hotkey(app, &hotkey_str)
 }
 
+/// Result of hotkey registration attempt
+#[derive(Debug, Clone)]
+pub struct HotkeyRegistrationResult {
+    /// Whether registration succeeded
+    pub success: bool,
+    /// The hotkey that was successfully registered (may differ from requested)
+    pub registered_hotkey: Option<String>,
+    /// Warning message if registration failed or used fallback
+    pub warning: Option<String>,
+}
+
 /// Set up global shortcut with a specific hotkey string
+/// If the primary hotkey fails, attempts fallback hotkeys
 pub fn setup_global_shortcut_with_hotkey(app: AppHandle, hotkey_str: &str) -> Result<()> {
+    // Validate hotkey format first
+    if !is_valid_hotkey(hotkey_str) {
+        eprintln!("Warning: Invalid hotkey format '{}' - hotkeys must include at least one modifier key (Cmd, Ctrl, Shift, Alt) unless using function keys (F1-F12)", hotkey_str);
+        // Try with default hotkey instead
+        return setup_global_shortcut_with_hotkey_internal(app, DEFAULT_HOTKEY, true);
+    }
+
+    setup_global_shortcut_with_hotkey_internal(app, hotkey_str, false)
+}
+
+/// Internal function that handles hotkey registration with fallback logic
+fn setup_global_shortcut_with_hotkey_internal(app: AppHandle, hotkey_str: &str, is_fallback: bool) -> Result<()> {
     let shortcut = parse_hotkey(hotkey_str)?;
 
     // Unregister previous shortcut if any
@@ -161,7 +189,21 @@ pub fn setup_global_shortcut_with_hotkey(app: AppHandle, hotkey_str: &str) -> Re
             }
         }
     }) {
-        eprintln!("Warning: Failed to set up global shortcut callback: {}", e);
+        // Callback setup failed - try fallback if this wasn't already a fallback attempt
+        let error_msg = format!("{}", e);
+        eprintln!("Warning: Failed to set up global shortcut callback for '{}': {}", hotkey_str, error_msg);
+
+        if !is_fallback && hotkey_str != FALLBACK_HOTKEY {
+            eprintln!("Attempting fallback hotkey '{}'...", FALLBACK_HOTKEY);
+            return setup_global_shortcut_with_hotkey_internal(app, FALLBACK_HOTKEY, true);
+        }
+
+        // Emit warning event to frontend
+        let _ = app.emit("hotkey-warning", serde_json::json!({
+            "error": error_msg,
+            "message": "Failed to register hotkey. Grant accessibility permissions in System Preferences > Privacy & Security > Accessibility."
+        }));
+
         eprintln!("The app will work but global hotkey won't be available.");
         eprintln!("You may need to grant accessibility permissions in System Preferences.");
         return Ok(()); // Don't fail, just warn
@@ -169,18 +211,64 @@ pub fn setup_global_shortcut_with_hotkey(app: AppHandle, hotkey_str: &str) -> Re
 
     // Try to register the shortcut
     if let Err(e) = app_clone.global_shortcut().register(shortcut) {
-        eprintln!("Warning: Failed to register global shortcut: {}", e);
+        let error_msg = format!("{}", e);
+        eprintln!("Warning: Failed to register global shortcut '{}': {}", hotkey_str, error_msg);
+
+        // Determine error type and provide specific guidance
+        let user_message = if error_msg.contains("RegisterEventHotKey failed") {
+            format!(
+                "Could not register hotkey '{}'. This may be because:\n\
+                 1. The hotkey conflicts with a system shortcut (Spotlight, input switching, etc.)\n\
+                 2. Another application has claimed this hotkey\n\
+                 3. Accessibility permissions are not granted",
+                hotkey_str
+            )
+        } else {
+            format!("Failed to register hotkey '{}': {}", hotkey_str, error_msg)
+        };
+
+        // Try fallback if this wasn't already a fallback attempt
+        if !is_fallback && hotkey_str != FALLBACK_HOTKEY {
+            eprintln!("Attempting fallback hotkey '{}'...", FALLBACK_HOTKEY);
+            return setup_global_shortcut_with_hotkey_internal(app_clone, FALLBACK_HOTKEY, true);
+        }
+
+        // Emit warning event to frontend
+        let _ = app_clone.emit("hotkey-warning", serde_json::json!({
+            "error": error_msg,
+            "requestedHotkey": hotkey_str,
+            "message": user_message
+        }));
+
         eprintln!("The app will work but global hotkey won't be available.");
         eprintln!("Grant accessibility permissions: System Preferences > Privacy & Security > Accessibility");
     } else {
-        // Store the registered shortcut
+        // Store the registered shortcut and active hotkey
         if let Ok(mut current) = CURRENT_SHORTCUT.lock() {
             *current = Some(shortcut);
         }
-        println!("[DEBUG] Global shortcut registered: {}", hotkey_str);
+        if let Ok(mut active) = ACTIVE_HOTKEY.lock() {
+            *active = Some(hotkey_str.to_string());
+        }
+
+        // If we used a fallback, notify the user
+        if is_fallback {
+            println!("[DEBUG] Global shortcut registered with fallback: {}", hotkey_str);
+            let _ = app_clone.emit("hotkey-fallback", serde_json::json!({
+                "registeredHotkey": hotkey_str,
+                "message": format!("Original hotkey could not be registered. Using '{}' instead.", hotkey_str)
+            }));
+        } else {
+            println!("[DEBUG] Global shortcut registered: {}", hotkey_str);
+        }
     }
 
     Ok(())
+}
+
+/// Get the currently active hotkey string
+pub fn get_active_hotkey() -> Option<String> {
+    ACTIVE_HOTKEY.lock().ok().and_then(|guard| guard.clone())
 }
 
 /// Update the global shortcut to a new hotkey
@@ -710,5 +798,46 @@ mod tests {
             let result = request_accessibility_permission();
             assert!(result.is_ok());
         }
+    }
+
+    // --- Hotkey validation integration tests ---
+
+    #[test]
+    fn test_hotkey_validation_integration() {
+        // Test that valid hotkeys pass validation
+        assert!(is_valid_hotkey("CommandOrControl+Shift+Space"));
+        assert!(is_valid_hotkey("F5"));
+        assert!(is_valid_hotkey("Ctrl+Alt+R"));
+
+        // Test that invalid hotkeys fail validation
+        assert!(!is_valid_hotkey("Space"));  // No modifier
+        assert!(!is_valid_hotkey("A"));       // No modifier
+        assert!(!is_valid_hotkey(""));        // Empty
+    }
+
+    #[test]
+    fn test_default_and_fallback_hotkeys_parse() {
+        // Ensure DEFAULT_HOTKEY and FALLBACK_HOTKEY can be parsed
+        let default_result = parse_hotkey(DEFAULT_HOTKEY);
+        assert!(default_result.is_ok(), "DEFAULT_HOTKEY should parse: {:?}", default_result);
+
+        let fallback_result = parse_hotkey(FALLBACK_HOTKEY);
+        assert!(fallback_result.is_ok(), "FALLBACK_HOTKEY should parse: {:?}", fallback_result);
+    }
+
+    #[test]
+    fn test_default_hotkey_has_correct_structure() {
+        let shortcut = parse_hotkey(DEFAULT_HOTKEY).unwrap();
+        assert_eq!(shortcut.key, Code::Space);
+        assert!(has_modifier(&shortcut, Modifiers::SUPER));
+        assert!(has_modifier(&shortcut, Modifiers::SHIFT));
+    }
+
+    #[test]
+    fn test_fallback_hotkey_has_correct_structure() {
+        let shortcut = parse_hotkey(FALLBACK_HOTKEY).unwrap();
+        assert_eq!(shortcut.key, Code::KeyR);
+        assert!(has_modifier(&shortcut, Modifiers::SUPER));
+        assert!(has_modifier(&shortcut, Modifiers::SHIFT));
     }
 }

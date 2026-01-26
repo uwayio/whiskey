@@ -121,7 +121,84 @@ impl Default for Settings {
     }
 }
 
+/// Default hotkey to use when validation fails or as fallback
+pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+Space";
+/// Fallback hotkey if default fails (less likely to conflict with system shortcuts)
+pub const FALLBACK_HOTKEY: &str = "CommandOrControl+Shift+R";
+
+/// Validates that a hotkey string is well-formed and safe to register.
+///
+/// Returns `true` if the hotkey:
+/// - Has at least one valid key
+/// - Has at least one modifier (unless it's a function key F1-F12)
+/// - Is not just a single character key without modifiers
+pub fn is_valid_hotkey(hotkey: &str) -> bool {
+    let parts: Vec<&str> = hotkey.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+
+    let has_modifier = parts.iter().any(|p| {
+        matches!(p.to_lowercase().as_str(),
+            "commandorcontrol" | "cmdorctrl" | "command" | "cmd" | "super" |
+            "control" | "ctrl" | "shift" | "alt" | "option" | "meta"
+        )
+    });
+
+    // Check for function keys (F1-F12)
+    let is_function_key_only = parts.iter().any(|p| {
+        let p_lower = p.to_lowercase();
+        if p_lower.starts_with('f') && p_lower.len() <= 3 {
+            // Try to parse the number after 'f'
+            p_lower[1..].parse::<u32>().map(|n| n >= 1 && n <= 12).unwrap_or(false)
+        } else {
+            false
+        }
+    });
+
+    let has_key = parts.iter().any(|p| {
+        let p_lower = p.to_lowercase();
+        // Function keys
+        if p_lower.starts_with('f') && p_lower.len() <= 3 {
+            if let Ok(n) = p_lower[1..].parse::<u32>() {
+                return n >= 1 && n <= 12;
+            }
+        }
+        // Other valid keys
+        matches!(p_lower.as_str(),
+            "space" | "enter" | "return" | "tab" | "escape" | "esc" |
+            "backspace" | "delete" |
+            "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" |
+            "n" | "o" | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z" |
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        )
+    });
+
+    // Function keys alone are valid, other keys need at least one modifier
+    has_key && (has_modifier || is_function_key_only)
+}
+
 impl Settings {
+    /// Validate settings and fix any invalid values.
+    /// This is called after loading settings from disk to handle:
+    /// - Corrupted/invalid hotkeys from previous versions
+    /// - Invalid field values that could cause runtime errors
+    pub fn validate_and_fix(&mut self) -> bool {
+        let mut was_fixed = false;
+
+        // Validate hotkey - must have at least one modifier (unless function key)
+        if !is_valid_hotkey(&self.hotkey) {
+            warn!(
+                "[settings] Invalid hotkey '{}', resetting to default '{}'",
+                self.hotkey, DEFAULT_HOTKEY
+            );
+            self.hotkey = DEFAULT_HOTKEY.to_string();
+            was_fixed = true;
+        }
+
+        was_fixed
+    }
+
     /// Build an initial prompt for Whisper priming
     /// Includes terms from enabled vocabulary categories and legacy custom_vocabulary
     /// Returns a default prompt optimized for dictation accuracy
@@ -178,11 +255,22 @@ impl Settings {
             }
         }
 
+        // Validate and fix any invalid settings (e.g., corrupted hotkeys)
+        let was_fixed = self.validate_and_fix();
+
         // Load API keys from Keychain (macOS) or fall back to settings file for migration
         self.load_api_keys_from_keychain();
 
         // Migrate old vocabulary format if needed
         self.migrate_vocabulary();
+
+        // If settings were fixed, save them back to disk
+        if was_fixed {
+            debug!("[settings] Settings were fixed, saving to disk");
+            if let Err(e) = self.save() {
+                warn!("[settings] Failed to save fixed settings: {}", e);
+            }
+        }
 
         Ok(())
     }
@@ -744,5 +832,138 @@ mod tests {
 
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert!(restored.selected_input_device.is_none());
+    }
+
+    // --- Hotkey validation tests ---
+
+    #[test]
+    fn test_is_valid_hotkey_with_modifiers() {
+        // Valid hotkeys with modifiers
+        assert!(is_valid_hotkey("CommandOrControl+Shift+Space"));
+        assert!(is_valid_hotkey("Ctrl+Shift+A"));
+        assert!(is_valid_hotkey("Cmd+Alt+R"));
+        assert!(is_valid_hotkey("Control+Space"));
+        assert!(is_valid_hotkey("Shift+Enter"));
+        assert!(is_valid_hotkey("Alt+1"));
+        assert!(is_valid_hotkey("Option+Delete"));
+        assert!(is_valid_hotkey("Meta+Tab"));
+        assert!(is_valid_hotkey("Super+Escape"));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_function_keys() {
+        // Function keys are valid without modifiers
+        assert!(is_valid_hotkey("F1"));
+        assert!(is_valid_hotkey("F2"));
+        assert!(is_valid_hotkey("F5"));
+        assert!(is_valid_hotkey("F10"));
+        assert!(is_valid_hotkey("F11"));
+        assert!(is_valid_hotkey("F12"));
+
+        // Function keys with modifiers are also valid
+        assert!(is_valid_hotkey("Ctrl+F5"));
+        assert!(is_valid_hotkey("Shift+F1"));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_invalid_no_modifier() {
+        // Keys without modifiers (not function keys) are invalid
+        assert!(!is_valid_hotkey("Space"));
+        assert!(!is_valid_hotkey("A"));
+        assert!(!is_valid_hotkey("Enter"));
+        assert!(!is_valid_hotkey("1"));
+        assert!(!is_valid_hotkey("Escape"));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_invalid_empty() {
+        // Empty or invalid strings
+        assert!(!is_valid_hotkey(""));
+        assert!(!is_valid_hotkey("   "));
+        assert!(!is_valid_hotkey("+"));
+        assert!(!is_valid_hotkey("++"));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_invalid_only_modifiers() {
+        // Only modifiers, no key
+        assert!(!is_valid_hotkey("Ctrl"));
+        assert!(!is_valid_hotkey("Ctrl+Shift"));
+        assert!(!is_valid_hotkey("Cmd+Alt+Shift"));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_invalid_unknown_parts() {
+        // Unknown parts with no valid key
+        assert!(!is_valid_hotkey("InvalidKey"));
+        assert!(!is_valid_hotkey("Ctrl+Unknown"));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_case_insensitive() {
+        // Case should not matter
+        assert!(is_valid_hotkey("COMMANDORCONTROL+SHIFT+SPACE"));
+        assert!(is_valid_hotkey("commandorcontrol+shift+space"));
+        assert!(is_valid_hotkey("f5"));
+        assert!(is_valid_hotkey("F5"));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_with_whitespace() {
+        // Whitespace around parts should be handled
+        assert!(is_valid_hotkey("Ctrl + Shift + A"));
+        assert!(is_valid_hotkey("  F5  "));
+    }
+
+    #[test]
+    fn test_is_valid_hotkey_invalid_function_key_numbers() {
+        // F13+ are not standard function keys in our validation
+        // F0 is not a valid function key
+        assert!(!is_valid_hotkey("F0"));
+        assert!(!is_valid_hotkey("F13"));
+        assert!(!is_valid_hotkey("F99"));
+    }
+
+    #[test]
+    fn test_validate_and_fix_valid_hotkey() {
+        let mut settings = Settings::default();
+        settings.hotkey = "Ctrl+Shift+A".to_string();
+        let was_fixed = settings.validate_and_fix();
+        assert!(!was_fixed);
+        assert_eq!(settings.hotkey, "Ctrl+Shift+A");
+    }
+
+    #[test]
+    fn test_validate_and_fix_invalid_hotkey_space_only() {
+        let mut settings = Settings::default();
+        settings.hotkey = "Space".to_string();
+        let was_fixed = settings.validate_and_fix();
+        assert!(was_fixed);
+        assert_eq!(settings.hotkey, DEFAULT_HOTKEY);
+    }
+
+    #[test]
+    fn test_validate_and_fix_invalid_hotkey_empty() {
+        let mut settings = Settings::default();
+        settings.hotkey = "".to_string();
+        let was_fixed = settings.validate_and_fix();
+        assert!(was_fixed);
+        assert_eq!(settings.hotkey, DEFAULT_HOTKEY);
+    }
+
+    #[test]
+    fn test_validate_and_fix_function_key() {
+        let mut settings = Settings::default();
+        settings.hotkey = "F5".to_string();
+        let was_fixed = settings.validate_and_fix();
+        assert!(!was_fixed);
+        assert_eq!(settings.hotkey, "F5");
+    }
+
+    #[test]
+    fn test_default_and_fallback_hotkeys_are_valid() {
+        // Ensure our default and fallback hotkeys pass validation
+        assert!(is_valid_hotkey(DEFAULT_HOTKEY));
+        assert!(is_valid_hotkey(FALLBACK_HOTKEY));
     }
 }
