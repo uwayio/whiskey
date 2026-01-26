@@ -475,6 +475,34 @@ pub fn resample_to_16khz(samples: &[f32], original_rate: u32) -> Vec<f32> {
     resampled
 }
 
+/// Information about the audio input device
+#[derive(Clone, serde::Serialize)]
+pub struct AudioDeviceInfo {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Get information about the default audio input device
+pub fn get_audio_device_info() -> Result<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| anyhow!("No input device available"))?;
+
+    let device_name = device.name().unwrap_or_else(|_| "Unknown".to_string());
+
+    let config = device
+        .default_input_config()
+        .map_err(|e| anyhow!("Failed to get input config: {}", e))?;
+
+    Ok(AudioDeviceInfo {
+        device_name,
+        sample_rate: config.sample_rate().0,
+        channels: config.channels(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

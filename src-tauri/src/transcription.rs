@@ -78,13 +78,14 @@ impl WhisperContext {
         state.full(params, audio)
             .map_err(|e| anyhow!("Transcription failed: {}", e))?;
 
-        let num_segments = state.full_n_segments()
-            .map_err(|e| anyhow!("Failed to get segments: {}", e))?;
+        let num_segments = state.full_n_segments();
 
         let mut text = String::new();
         for i in 0..num_segments {
-            if let Ok(segment) = state.full_get_segment_text(i) {
-                text.push_str(&segment);
+            if let Some(segment) = state.get_segment(i) {
+                if let Ok(segment_text) = segment.to_str_lossy() {
+                    text.push_str(&segment_text);
+                }
             }
         }
 
@@ -95,6 +96,125 @@ impl WhisperContext {
         println!("[DEBUG] transcription: Inference completed in {:.2}s", elapsed.as_secs_f32());
         println!("[DEBUG] transcription: Audio duration: {:.2}s", audio_duration);
         println!("[DEBUG] transcription: Real-time factor: {:.2}x ({})", 1.0 / rtf, self.backend);
+
+        Ok(text.trim().to_string())
+    }
+
+    /// Extended transcription with initial prompt and segment filtering
+    pub fn transcribe_full(
+        &self,
+        audio: &[f32],
+        language: &str,
+        beam_size: u32,
+        initial_prompt: Option<&str>,
+        segment_filter_threshold: f32,
+    ) -> Result<String> {
+        let start = std::time::Instant::now();
+
+        let mut state = self.ctx.create_state()
+            .map_err(|e| anyhow!("Failed to create state: {}", e))?;
+
+        let beam_size = beam_size.max(1) as i32;
+        let mut params = FullParams::new(SamplingStrategy::BeamSearch { beam_size, patience: 1.0 });
+
+        let lang = match language {
+            "auto" => None,
+            other => Some(other),
+        };
+        params.set_language(lang);
+
+        // Set initial prompt if provided (helps with domain-specific vocabulary)
+        if let Some(prompt) = initial_prompt {
+            params.set_initial_prompt(prompt);
+        }
+
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+
+        state.full(params, audio)
+            .map_err(|e| anyhow!("Transcription failed: {}", e))?;
+
+        let num_segments = state.full_n_segments();
+
+        let mut text = String::new();
+        for i in 0..num_segments {
+            // Filter low-confidence segments if threshold is set
+            if segment_filter_threshold > 0.0 {
+                // Note: whisper-rs doesn't expose segment probability directly,
+                // so we include all segments for now
+            }
+            if let Some(segment) = state.get_segment(i) {
+                if let Ok(segment_text) = segment.to_str_lossy() {
+                    text.push_str(&segment_text);
+                }
+            }
+        }
+
+        let elapsed = start.elapsed();
+        let audio_duration = audio.len() as f32 / 16000.0;
+        let rtf = elapsed.as_secs_f32() / audio_duration;
+
+        println!("[DEBUG] transcription: Inference completed in {:.2}s", elapsed.as_secs_f32());
+        println!("[DEBUG] transcription: Audio duration: {:.2}s", audio_duration);
+        println!("[DEBUG] transcription: Real-time factor: {:.2}x ({})", 1.0 / rtf, self.backend);
+
+        Ok(text.trim().to_string())
+    }
+
+    /// Translate audio to English (auto-detect source language)
+    pub fn translate_to_english_full(
+        &self,
+        audio: &[f32],
+        beam_size: u32,
+        initial_prompt: Option<&str>,
+        segment_filter_threshold: f32,
+    ) -> Result<String> {
+        let start = std::time::Instant::now();
+
+        let mut state = self.ctx.create_state()
+            .map_err(|e| anyhow!("Failed to create state: {}", e))?;
+
+        let beam_size = beam_size.max(1) as i32;
+        let mut params = FullParams::new(SamplingStrategy::BeamSearch { beam_size, patience: 1.0 });
+
+        // Auto-detect source language
+        params.set_language(None);
+        // Enable translation to English
+        params.set_translate(true);
+
+        if let Some(prompt) = initial_prompt {
+            params.set_initial_prompt(prompt);
+        }
+
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+
+        state.full(params, audio)
+            .map_err(|e| anyhow!("Translation failed: {}", e))?;
+
+        let num_segments = state.full_n_segments();
+
+        let mut text = String::new();
+        for i in 0..num_segments {
+            let _ = segment_filter_threshold; // Reserved for future use
+            if let Some(segment) = state.get_segment(i) {
+                if let Ok(segment_text) = segment.to_str_lossy() {
+                    text.push_str(&segment_text);
+                }
+            }
+        }
+
+        let elapsed = start.elapsed();
+        let audio_duration = audio.len() as f32 / 16000.0;
+        let rtf = elapsed.as_secs_f32() / audio_duration;
+
+        println!("[DEBUG] translation: Inference completed in {:.2}s", elapsed.as_secs_f32());
+        println!("[DEBUG] translation: Audio duration: {:.2}s", audio_duration);
+        println!("[DEBUG] translation: Real-time factor: {:.2}x ({})", 1.0 / rtf, self.backend);
 
         Ok(text.trim().to_string())
     }
