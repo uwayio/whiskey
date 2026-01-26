@@ -54,11 +54,22 @@ interface TranscriptionInfo {
   coreml_enabled: boolean;
 }
 
-interface AudioDeviceInfo {
+interface AudioInputDevice {
+  id: string;
   name: string;
-  is_bluetooth: boolean;
   sample_rate: number;
   channels: number;
+  is_default: boolean;
+  is_selected: boolean;
+  device_type: string;
+}
+
+interface MicrophoneStatus {
+  has_input_devices: boolean;
+  device_count: number;
+  selected_device_available: boolean;
+  selected_device_name: string | null;
+  warning: string | null;
 }
 
 interface CalibrationResult {
@@ -153,9 +164,11 @@ export default function Settings({ onBack: _onBack }: Props) {
   const [accelerationInfo, setAccelerationInfo] = useState<AccelerationInfo | null>(null);
   const [downloadedModels, setDownloadedModels] = useState<ModelInfo[]>([]);
   const [transcriptionInfo, setTranscriptionInfo] = useState<TranscriptionInfo | null>(null);
-  const [audioDeviceInfo, setAudioDeviceInfo] = useState<AudioDeviceInfo | null>(null);
   const [calibrationResult, setCalibrationResult] = useState<CalibrationResult | null>(null);
   const [calibrationProgress, setCalibrationProgress] = useState<CalibrationProgress | null>(null);
+  const [inputDevices, setInputDevices] = useState<AudioInputDevice[]>([]);
+  const [microphoneStatus, setMicrophoneStatus] = useState<MicrophoneStatus | null>(null);
+  const [isRefreshingDevices, setIsRefreshingDevices] = useState(false);
 
   // Re-calibration modal state
   const [showRecalibrationModal, setShowRecalibrationModal] = useState(false);
@@ -170,8 +183,9 @@ export default function Settings({ onBack: _onBack }: Props) {
     loadAccelerationInfo();
     loadDownloadedModels();
     loadTranscriptionInfo();
-    loadAudioDeviceInfo();
     loadCalibrationResult();
+    loadInputDevices();
+    loadMicrophoneStatus();
 
     // Listen for download progress updates (legacy)
     const unlistenLegacy = listen<number>("download-progress", (event) => {
@@ -254,21 +268,56 @@ export default function Settings({ onBack: _onBack }: Props) {
     }
   }
 
-  async function loadAudioDeviceInfo() {
-    try {
-      const info = await invoke<AudioDeviceInfo>("get_audio_device_info");
-      setAudioDeviceInfo(info);
-    } catch (e) {
-      console.log("Audio device info not available:", e);
-    }
-  }
-
   async function loadCalibrationResult() {
     try {
       const result = await invoke<CalibrationResult | null>("get_calibration_result");
       setCalibrationResult(result);
     } catch (e) {
       console.error("Failed to load calibration result:", e);
+    }
+  }
+
+  async function loadInputDevices() {
+    try {
+      const devices = await invoke<AudioInputDevice[]>("list_input_devices");
+      setInputDevices(devices);
+    } catch (e) {
+      console.error("Failed to load input devices:", e);
+    }
+  }
+
+  async function loadMicrophoneStatus() {
+    try {
+      const status = await invoke<MicrophoneStatus>("check_microphone_status");
+      setMicrophoneStatus(status);
+    } catch (e) {
+      console.error("Failed to check microphone status:", e);
+    }
+  }
+
+  async function refreshInputDevices() {
+    setIsRefreshingDevices(true);
+    try {
+      await loadInputDevices();
+      await loadMicrophoneStatus();
+      setMessage("Device list refreshed");
+      setTimeout(() => setMessage(""), 2000);
+    } catch (e) {
+      setMessage(`Failed to refresh devices: ${e}`);
+    } finally {
+      setIsRefreshingDevices(false);
+    }
+  }
+
+  async function selectInputDevice(deviceId: string | null) {
+    try {
+      await invoke("select_input_device", { deviceId });
+      await loadInputDevices();
+      await loadMicrophoneStatus();
+      setMessage(deviceId ? "Input device selected" : "Using system default device");
+      setTimeout(() => setMessage(""), 2000);
+    } catch (e) {
+      setMessage(`Failed to select device: ${e}`);
     }
   }
 
@@ -1020,32 +1069,127 @@ export default function Settings({ onBack: _onBack }: Props) {
           <h2 className="text-lg font-semibold text-gray-900 mb-4">Recording</h2>
 
           <div className="space-y-4">
-            {/* Audio Device Info */}
-            {audioDeviceInfo && (
-              <div className="bg-gray-50 rounded-xl p-4 mb-4">
-                <div className="flex items-center gap-2 mb-2">
-                  {audioDeviceInfo.is_bluetooth ? (
-                    <svg className="w-5 h-5 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.14 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
-                    </svg>
-                  ) : (
-                    <svg className="w-5 h-5 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
-                    </svg>
-                  )}
-                  <span className="font-medium text-gray-900">{audioDeviceInfo.name}</span>
-                </div>
-                <div className="flex items-center gap-4 text-sm text-gray-500">
-                  <span>{audioDeviceInfo.sample_rate / 1000}kHz</span>
-                  <span>{audioDeviceInfo.channels === 1 ? "Mono" : "Stereo"}</span>
-                  {audioDeviceInfo.is_bluetooth && (
-                    <span className="px-2 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs font-medium">
-                      Bluetooth
-                    </span>
-                  )}
+            {/* Microphone Warning */}
+            {microphoneStatus?.warning && (
+              <div className="bg-yellow-50 border border-yellow-200 rounded-xl p-4 mb-4">
+                <div className="flex items-start gap-3">
+                  <svg className="w-5 h-5 text-yellow-600 mt-0.5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                  </svg>
+                  <div className="flex-1">
+                    <h3 className="font-medium text-yellow-800">Microphone Warning</h3>
+                    <p className="text-sm text-yellow-700 mt-1">{microphoneStatus.warning}</p>
+                  </div>
                 </div>
               </div>
             )}
+
+            {/* Input Device Selector */}
+            <div className="mb-4">
+              <div className="flex items-center justify-between mb-2">
+                <label className="block text-sm font-medium text-gray-700">
+                  Input Device
+                </label>
+                <button
+                  onClick={refreshInputDevices}
+                  disabled={isRefreshingDevices}
+                  className="flex items-center gap-1 text-xs text-orange-500 hover:text-orange-600 disabled:opacity-50"
+                >
+                  <svg
+                    className={`w-3.5 h-3.5 ${isRefreshingDevices ? "animate-spin" : ""}`}
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                  </svg>
+                  Refresh
+                </button>
+              </div>
+
+              {inputDevices.length === 0 ? (
+                <div className="bg-red-50 rounded-xl p-4 text-center">
+                  <svg className="w-8 h-8 text-red-400 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                  </svg>
+                  <p className="text-sm text-red-600 font-medium">No microphones detected</p>
+                  <p className="text-xs text-red-500 mt-1">Please connect a microphone and click Refresh</p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {/* System Default Option */}
+                  <button
+                    onClick={() => selectInputDevice(null)}
+                    className={`w-full p-3 rounded-xl text-left transition-all flex items-center gap-3 ${
+                      inputDevices.every(d => !d.is_selected) || inputDevices.find(d => d.is_selected && d.is_default)
+                        ? "bg-orange-50 border-2 border-orange-500"
+                        : "bg-gray-50 border-2 border-transparent hover:bg-gray-100"
+                    }`}
+                  >
+                    <div className="w-8 h-8 rounded-full bg-gray-200 flex items-center justify-center flex-shrink-0">
+                      <svg className="w-4 h-4 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+                      </svg>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium text-gray-900 truncate">System Default</div>
+                      <div className="text-xs text-gray-500">
+                        Uses macOS default input device
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Available Devices */}
+                  {inputDevices.map((device) => (
+                    <button
+                      key={device.id}
+                      onClick={() => selectInputDevice(device.id)}
+                      className={`w-full p-3 rounded-xl text-left transition-all flex items-center gap-3 ${
+                        device.is_selected && !device.is_default
+                          ? "bg-orange-50 border-2 border-orange-500"
+                          : "bg-gray-50 border-2 border-transparent hover:bg-gray-100"
+                      }`}
+                    >
+                      <div className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 ${
+                        device.device_type === "bluetooth" ? "bg-blue-100" :
+                        device.device_type === "usb" ? "bg-green-100" :
+                        device.device_type === "built-in" ? "bg-gray-200" :
+                        device.device_type === "virtual" ? "bg-purple-100" : "bg-gray-200"
+                      }`}>
+                        {device.device_type === "bluetooth" ? (
+                          <svg className="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.14 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
+                          </svg>
+                        ) : device.device_type === "usb" ? (
+                          <svg className="w-4 h-4 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 18h.01M7 21h10a2 2 0 002-2V5a2 2 0 00-2-2H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
+                          </svg>
+                        ) : (
+                          <svg className="w-4 h-4 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                          </svg>
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-gray-900 truncate">{device.name}</span>
+                          {device.is_default && (
+                            <span className="px-1.5 py-0.5 bg-gray-200 text-gray-600 text-xs rounded-full flex-shrink-0">
+                              Default
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 text-xs text-gray-500 mt-0.5">
+                          <span>{device.sample_rate / 1000}kHz</span>
+                          <span>{device.channels === 1 ? "Mono" : "Stereo"}</span>
+                          <span className="capitalize">{device.device_type}</span>
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
 
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">

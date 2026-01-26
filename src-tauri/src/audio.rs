@@ -132,14 +132,18 @@ pub struct AudioRecorder {
     buffer: AudioBuffer,
     stop_signal: Arc<StopSignal>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
+    device_id: Option<String>,
 }
 
 impl AudioRecorder {
+    /// Create a new AudioRecorder using the default input device
     pub fn new() -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| anyhow!("No input device available"))?;
+        Self::with_device(None)
+    }
+
+    /// Create a new AudioRecorder with a specific device
+    pub fn with_device(device_id: Option<String>) -> Result<Self> {
+        let device = get_input_device(device_id.as_deref())?;
 
         let config = device.default_input_config()?;
         let sample_rate = config.sample_rate().0;
@@ -148,15 +152,17 @@ impl AudioRecorder {
             buffer: AudioBuffer::new(sample_rate),
             stop_signal: Arc::new(StopSignal::new()),
             thread_handle: None,
+            device_id,
         })
     }
 
     pub fn start(&mut self) -> Result<()> {
         let buffer = self.buffer.clone();
         let stop_signal = self.stop_signal.clone();
+        let device_id = self.device_id.clone();
 
         let handle = std::thread::spawn(move || {
-            if let Err(e) = run_recording_loop(buffer, stop_signal) {
+            if let Err(e) = run_recording_loop(buffer, stop_signal, device_id) {
                 eprintln!("Recording error: {}", e);
             }
         });
@@ -339,11 +345,8 @@ fn u16_to_f32(data: &[u16], channels: usize) -> Vec<f32> {
     mono
 }
 
-fn run_recording_loop(buffer: AudioBuffer, stop_signal: Arc<StopSignal>) -> Result<()> {
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| anyhow!("No input device available"))?;
+fn run_recording_loop(buffer: AudioBuffer, stop_signal: Arc<StopSignal>, device_id: Option<String>) -> Result<()> {
+    let device = get_input_device(device_id.as_deref())?;
 
     // Log detailed device info
     if let Ok(name) = device.name() {
@@ -475,7 +478,7 @@ pub fn resample_to_16khz(samples: &[f32], original_rate: u32) -> Vec<f32> {
     resampled
 }
 
-/// Information about the audio input device
+/// Information about the audio input device (legacy)
 #[derive(Clone, serde::Serialize)]
 pub struct AudioDeviceInfo {
     pub device_name: String,
@@ -483,7 +486,26 @@ pub struct AudioDeviceInfo {
     pub channels: u16,
 }
 
-/// Get information about the default audio input device
+/// Information about an available audio input device
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AudioInputDevice {
+    /// Unique identifier for the device (device name is used as ID on most platforms)
+    pub id: String,
+    /// Human-readable device name
+    pub name: String,
+    /// Sample rate in Hz
+    pub sample_rate: u32,
+    /// Number of audio channels
+    pub channels: u16,
+    /// Whether this is the system default device
+    pub is_default: bool,
+    /// Whether this is currently selected in settings
+    pub is_selected: bool,
+    /// Device type hint (built-in, usb, bluetooth, etc.)
+    pub device_type: String,
+}
+
+/// Get information about the default audio input device (legacy function for backward compatibility)
 pub fn get_audio_device_info() -> Result<AudioDeviceInfo> {
     let host = cpal::default_host();
     let device = host
@@ -501,6 +523,150 @@ pub fn get_audio_device_info() -> Result<AudioDeviceInfo> {
         sample_rate: config.sample_rate().0,
         channels: config.channels(),
     })
+}
+
+/// Detect device type based on name heuristics
+fn detect_device_type(name: &str) -> String {
+    let name_lower = name.to_lowercase();
+
+    if name_lower.contains("bluetooth") || name_lower.contains("airpods") || name_lower.contains("beats") {
+        "bluetooth".to_string()
+    } else if name_lower.contains("usb") || name_lower.contains("yeti") || name_lower.contains("rode") || name_lower.contains("blue") {
+        "usb".to_string()
+    } else if name_lower.contains("built-in") || name_lower.contains("macbook") || name_lower.contains("internal") {
+        "built-in".to_string()
+    } else if name_lower.contains("aggregate") || name_lower.contains("soundflower") || name_lower.contains("blackhole") {
+        "virtual".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+/// List all available audio input devices
+pub fn list_input_devices(selected_device_id: Option<&str>) -> Result<Vec<AudioInputDevice>> {
+    let host = cpal::default_host();
+    let default_device = host.default_input_device();
+    let default_name = default_device
+        .as_ref()
+        .and_then(|d| d.name().ok());
+
+    let mut devices = Vec::new();
+
+    for device in host.input_devices()? {
+        let name = match device.name() {
+            Ok(n) => n,
+            Err(_) => continue, // Skip devices we can't get name for
+        };
+
+        let config = match device.default_input_config() {
+            Ok(c) => c,
+            Err(_) => continue, // Skip devices we can't get config for
+        };
+
+        let is_default = default_name.as_ref().map(|d| d == &name).unwrap_or(false);
+        let is_selected = selected_device_id
+            .map(|id| id == name)
+            .unwrap_or(is_default); // If no device selected, default is selected
+        let device_type = detect_device_type(&name);
+
+        devices.push(AudioInputDevice {
+            id: name.clone(),
+            name: name.clone(),
+            sample_rate: config.sample_rate().0,
+            channels: config.channels(),
+            is_default,
+            is_selected,
+            device_type,
+        });
+    }
+
+    // Sort: selected first, then default, then alphabetically
+    devices.sort_by(|a, b| {
+        match (a.is_selected, b.is_selected) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => match (a.is_default, b.is_default) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.name.cmp(&b.name),
+            },
+        }
+    });
+
+    Ok(devices)
+}
+
+/// Get a specific input device by ID, or the default if not found
+pub fn get_input_device(device_id: Option<&str>) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+
+    if let Some(id) = device_id {
+        // Try to find the specific device
+        for device in host.input_devices()? {
+            if let Ok(name) = device.name() {
+                if name == id {
+                    return Ok(device);
+                }
+            }
+        }
+        // Device not found, log warning and fall back to default
+        log::debug!("[audio] selected device '{}' not found, using default", id);
+    }
+
+    // Return default device
+    host.default_input_device()
+        .ok_or_else(|| anyhow!("No input device available"))
+}
+
+/// Get microphone status for pre-recording checks
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MicrophoneStatus {
+    pub has_input_devices: bool,
+    pub device_count: usize,
+    pub selected_device_available: bool,
+    pub selected_device_name: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Check microphone status before recording
+pub fn check_microphone_status(selected_device_id: Option<&str>) -> MicrophoneStatus {
+    let host = cpal::default_host();
+    let devices: Vec<_> = host.input_devices()
+        .map(|iter| iter.collect())
+        .unwrap_or_default();
+
+    let device_count = devices.len();
+    let has_input_devices = device_count > 0;
+
+    let (selected_device_available, selected_device_name) = if let Some(id) = selected_device_id {
+        let available = devices.iter().any(|d| d.name().ok().as_ref() == Some(&id.to_string()));
+        (available, Some(id.to_string()))
+    } else {
+        // No specific device selected, check if default is available
+        let default_device = host.default_input_device();
+        let default_available = default_device.is_some();
+        let default_name = default_device.and_then(|d| d.name().ok());
+        (default_available, default_name)
+    };
+
+    let warning = if !has_input_devices {
+        Some("No microphone detected. Please connect a microphone.".to_string())
+    } else if !selected_device_available {
+        Some(format!(
+            "Selected microphone '{}' is not available. Please select a different device.",
+            selected_device_name.as_deref().unwrap_or("Unknown")
+        ))
+    } else {
+        None
+    };
+
+    MicrophoneStatus {
+        has_input_devices,
+        device_count,
+        selected_device_available,
+        selected_device_name,
+        warning,
+    }
 }
 
 #[cfg(test)]
@@ -925,5 +1091,14 @@ mod tests {
         let processor = RealtimeProcessor::new(16000);
         // Alpha should be between 0 and 1 for a valid filter
         assert!(processor.hp_alpha > 0.0 && processor.hp_alpha < 1.0);
+    }
+
+    #[test]
+    fn test_detect_device_type() {
+        assert_eq!(detect_device_type("AirPods Pro"), "bluetooth");
+        assert_eq!(detect_device_type("Blue Yeti"), "usb");
+        assert_eq!(detect_device_type("Built-in Microphone"), "built-in");
+        assert_eq!(detect_device_type("BlackHole 2ch"), "virtual");
+        assert_eq!(detect_device_type("Random Device"), "unknown");
     }
 }

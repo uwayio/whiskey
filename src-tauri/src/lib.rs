@@ -195,11 +195,31 @@ async fn start_recording(
         }
     }
 
-    debug!("[recording] start_recording: creating AudioRecorder");
-    let mut recorder = match audio::AudioRecorder::new() {
+    // Get selected input device from settings
+    let selected_device = {
+        let settings = state.settings.lock().await;
+        settings.selected_input_device.clone()
+    };
+
+    // Check microphone status before creating recorder
+    let mic_status = audio::check_microphone_status(selected_device.as_deref());
+    if let Some(warning) = &mic_status.warning {
+        warn!("[recording] start_recording: microphone warning: {}", warning);
+        // If no devices at all, we can't record
+        if !mic_status.has_input_devices {
+            if let Ok(mut is_recording) = state.is_recording.lock() {
+                *is_recording = false;
+            }
+            resume_and_clear_paused_media(&state);
+            return Err(warning.clone());
+        }
+    }
+
+    debug!("[recording] start_recording: creating AudioRecorder with device: {:?}", selected_device);
+    let mut recorder = match audio::AudioRecorder::with_device(selected_device) {
         Ok(r) => r,
         Err(e) => {
-            debug!("[recording] start_recording: AudioRecorder::new() failed: {}", e);
+            debug!("[recording] start_recording: AudioRecorder::with_device() failed: {}", e);
             // Reset is_recording flag on error
             if let Ok(mut is_recording) = state.is_recording.lock() {
                 *is_recording = false;
@@ -875,6 +895,35 @@ fn get_audio_device_info() -> Result<audio::AudioDeviceInfo, String> {
 }
 
 #[tauri::command]
+async fn list_input_devices(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<audio::AudioInputDevice>, String> {
+    let settings = state.settings.lock().await;
+    audio::list_input_devices(settings.selected_input_device.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn select_input_device(
+    state: tauri::State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<(), String> {
+    let mut settings = state.settings.lock().await;
+    settings.selected_input_device = device_id;
+    settings.save().map_err(|e| e.to_string())?;
+    debug!("[audio] Selected input device: {:?}", settings.selected_input_device);
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_microphone_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<audio::MicrophoneStatus, String> {
+    let settings = state.settings.lock().await;
+    Ok(audio::check_microphone_status(settings.selected_input_device.as_deref()))
+}
+
+#[tauri::command]
 fn check_accessibility_permission() -> bool {
     hotkey::check_accessibility_permission()
 }
@@ -1113,6 +1162,9 @@ pub fn run() {
             delete_model_files,
             get_transcription_info,
             get_audio_device_info,
+            list_input_devices,
+            select_input_device,
+            check_microphone_status,
             get_calibration_sentences,
             get_calibration_status,
             get_calibration_result,

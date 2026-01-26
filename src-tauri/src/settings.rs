@@ -64,6 +64,10 @@ pub struct Settings {
     /// This prevents background audio from interfering with voice transcription
     #[serde(default)]
     pub pause_media_during_recording: bool,
+    /// Selected input device ID (microphone)
+    /// If None, the system default device will be used
+    #[serde(default)]
+    pub selected_input_device: Option<String>,
 }
 
 fn default_language() -> String {
@@ -112,6 +116,7 @@ impl Default for Settings {
             segment_filter_threshold: 0.8,
             vocabulary_settings: VocabularySettings::default(),
             pause_media_during_recording: false,
+            selected_input_device: None,
         }
     }
 }
@@ -687,5 +692,57 @@ mod tests {
         let settings: Settings = serde_json::from_str(json).unwrap();
         // Should use default value of false for missing pause_media_during_recording
         assert!(!settings.pause_media_during_recording);
+    }
+
+    // --- selected_input_device tests ---
+
+    #[test]
+    fn test_selected_input_device_default() {
+        let settings = Settings::default();
+        // Default is None (use system default)
+        assert!(settings.selected_input_device.is_none());
+    }
+
+    #[test]
+    fn test_selected_input_device_serialization() {
+        let mut settings = Settings::default();
+        settings.selected_input_device = Some("MacBook Pro Microphone".to_string());
+
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("selected_input_device"));
+        assert!(json.contains("MacBook Pro Microphone"));
+
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.selected_input_device, Some("MacBook Pro Microphone".to_string()));
+    }
+
+    #[test]
+    fn test_deserialize_without_selected_input_device() {
+        // Old settings format without selected_input_device field
+        let json = r#"{
+            "openai_api_key": "",
+            "anthropic_api_key": "",
+            "ai_provider": "none",
+            "hotkey": "CommandOrControl+Shift+Space",
+            "recording_mode": "hold",
+            "whisper_model": "small",
+            "auto_paste": true
+        }"#;
+
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        // Should use default value of None for missing selected_input_device
+        assert!(settings.selected_input_device.is_none());
+    }
+
+    #[test]
+    fn test_selected_input_device_none_serialization() {
+        let settings = Settings::default();
+
+        let json = serde_json::to_string(&settings).unwrap();
+        // None value should serialize as null
+        assert!(json.contains("\"selected_input_device\":null"));
+
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.selected_input_device.is_none());
     }
 }
