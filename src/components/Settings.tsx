@@ -764,54 +764,47 @@ export default function Settings({ onBack: _onBack }: Props) {
               })}
             </div>
 
-            {/* Download/Load buttons */}
+            {/* Download/Load button - shows only the best option for this device */}
             <div className="space-y-2">
-              {accelerationInfo?.coreml_available ? (
-                <>
+              {(() => {
+                // Determine the best acceleration option based on device capabilities
+                const useCoreML = accelerationInfo?.recommended_backend === "coreml";
+                const accelerationLabel =
+                  accelerationInfo?.recommended_backend === "coreml" ? "Core ML" :
+                  accelerationInfo?.recommended_backend === "metal" ? "Metal" :
+                  accelerationInfo?.recommended_backend === "cuda" ? "CUDA" : null;
+
+                // Determine button text based on state
+                let buttonText: string;
+                if (isLoadingModel) {
+                  buttonText = "Loading model...";
+                } else if (isDownloadingModel && downloadProgress) {
+                  const fileLabel = downloadProgress.file_type === 'coreml' ? 'Core ML' : 'Model';
+                  buttonText = `Downloading ${fileLabel}... ${downloadProgress.progress}%`;
+                } else if (selectedModelInfo.isModelDownloaded) {
+                  // Model already downloaded
+                  if (useCoreML && !selectedModelInfo.hasCoreml) {
+                    buttonText = "Download Core ML & Load";
+                  } else {
+                    buttonText = "Load Model";
+                  }
+                } else {
+                  // Model not downloaded
+                  buttonText = accelerationLabel
+                    ? `Download with ${accelerationLabel}`
+                    : "Download Model";
+                }
+
+                return (
                   <button
-                    onClick={() => downloadModel(true)}
+                    onClick={() => downloadModel(useCoreML)}
                     disabled={isDownloadingModel || isLoadingModel}
                     className="w-full px-4 py-3 bg-orange-500 text-white rounded-xl font-medium hover:bg-orange-600 disabled:opacity-50 transition-colors"
                   >
-                    {isLoadingModel
-                      ? "Loading model..."
-                      : isDownloadingModel && downloadProgress
-                      ? `Downloading ${downloadProgress.file_type === 'coreml' ? 'Core ML' : 'Model'}... ${downloadProgress.progress}%`
-                      : selectedModelInfo.isModelDownloaded
-                      ? selectedModelInfo.hasCoreml
-                        ? "Load Model"
-                        : "Download Core ML & Load"
-                      : "Download with Core ML (Recommended)"}
+                    {buttonText}
                   </button>
-                  <button
-                    onClick={() => downloadModel(false)}
-                    disabled={isDownloadingModel || isLoadingModel}
-                    className="w-full px-4 py-2 bg-gray-100 text-gray-700 rounded-xl font-medium hover:bg-gray-200 disabled:opacity-50 transition-colors text-sm"
-                  >
-                    {isLoadingModel
-                      ? "Loading model..."
-                      : isDownloadingModel && downloadProgress
-                      ? `Downloading Model... ${downloadProgress.progress}%`
-                      : selectedModelInfo.isModelDownloaded
-                      ? "Load CPU-only"
-                      : "Download CPU-only version"}
-                  </button>
-                </>
-              ) : (
-                <button
-                  onClick={() => downloadModel(false)}
-                  disabled={isDownloadingModel || isLoadingModel}
-                  className="w-full px-4 py-3 bg-orange-500 text-white rounded-xl font-medium hover:bg-orange-600 disabled:opacity-50 transition-colors"
-                >
-                  {isLoadingModel
-                    ? "Loading model..."
-                    : isDownloadingModel && downloadProgress
-                    ? `Downloading Model... ${downloadProgress.progress}%`
-                    : selectedModelInfo.isModelDownloaded
-                    ? "Load Model"
-                    : "Download Model"}
-                </button>
-              )}
+                );
+              })()}
 
               {/* Show model status */}
               {selectedModelInfo.isModelDownloaded && (

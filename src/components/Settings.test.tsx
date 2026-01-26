@@ -39,27 +39,60 @@ const mockAccelerationInfo = {
   recommended_model: 'small',
 };
 
-function setupMocks() {
-  mockedInvoke.mockImplementation(async (cmd: string) => {
-    switch (cmd) {
-      case 'get_settings':
-        return mockSettings;
-      case 'check_accessibility_permission':
-        return true;
-      case 'detect_acceleration':
-        return mockAccelerationInfo;
-      case 'get_downloaded_models':
-        return [];
-      case 'get_transcription_info':
-        throw new Error('Not initialized');
-      case 'save_settings':
-        return undefined;
-      case 'update_hotkey':
-        return undefined;
-      default:
-        return undefined;
+const mockMicrophoneStatus = {
+  has_input_devices: true,
+  device_count: 1,
+  selected_device_available: true,
+  selected_device_name: 'MacBook Pro Microphone',
+  warning: null,
+};
+
+const mockInputDevices = [{
+  id: 'built-in',
+  name: 'MacBook Pro Microphone',
+  sample_rate: 48000,
+  channels: 1,
+  is_default: true,
+  is_selected: false,
+  device_type: 'built-in',
+}];
+
+// Default mock responses for commands that are always needed
+const defaultMockResponses: Record<string, unknown> = {
+  'list_input_devices': mockInputDevices,
+  'check_microphone_status': mockMicrophoneStatus,
+  'get_calibration_result': null,
+};
+
+// Helper to create a mock implementation with custom overrides
+function createMockInvoke(overrides: Record<string, unknown | (() => never)> = {}) {
+  return async (cmd: string) => {
+    // Check custom overrides first
+    if (cmd in overrides) {
+      const value = overrides[cmd];
+      if (typeof value === 'function') {
+        return (value as () => never)();
+      }
+      return value;
     }
-  });
+    // Then check default responses
+    if (cmd in defaultMockResponses) {
+      return defaultMockResponses[cmd];
+    }
+    return undefined;
+  };
+}
+
+function setupMocks() {
+  mockedInvoke.mockImplementation(createMockInvoke({
+    'get_settings': mockSettings,
+    'check_accessibility_permission': true,
+    'detect_acceleration': mockAccelerationInfo,
+    'get_downloaded_models': [],
+    'get_transcription_info': () => { throw new Error('Not initialized'); },
+    'save_settings': undefined,
+    'update_hotkey': undefined,
+  }));
 }
 
 describe('Settings Component', () => {
@@ -344,13 +377,12 @@ describe('Settings Error Handling', () => {
   });
 
   it('handles get_settings failure gracefully', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') throw new Error('Settings load failed');
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': () => { throw new Error('Settings load failed'); },
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -361,15 +393,14 @@ describe('Settings Error Handling', () => {
   });
 
   it('handles save_settings failure gracefully', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'save_settings') throw new Error('Save failed');
-      if (cmd === 'update_hotkey') return undefined;
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'save_settings': () => { throw new Error('Save failed'); },
+      'update_hotkey': undefined,
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -386,15 +417,14 @@ describe('Settings Error Handling', () => {
   });
 
   it('handles update_hotkey failure gracefully', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'save_settings') return undefined;
-      if (cmd === 'update_hotkey') throw new Error('Hotkey update failed');
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'save_settings': undefined,
+      'update_hotkey': () => { throw new Error('Hotkey update failed'); },
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -411,13 +441,12 @@ describe('Settings Error Handling', () => {
   });
 
   it('shows accessibility warning when permission not granted', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return false;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': false,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -427,14 +456,13 @@ describe('Settings Error Handling', () => {
   });
 
   it('can request accessibility permissions', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return false;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'request_accessibility_permission') return undefined;
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': false,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'request_accessibility_permission': undefined,
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -528,33 +556,49 @@ describe('Settings Model Download', () => {
     setupMocks();
   });
 
-  it('shows download button when Core ML is available', async () => {
+  it('shows single download button with Core ML when recommended_backend is coreml', async () => {
     render(<Settings onBack={() => {}} />);
 
     await waitFor(() => {
+      // Shows "Download with Core ML" when coreml is recommended
       expect(screen.getByText(/Download with Core ML/)).toBeInTheDocument();
     });
+
+    // Should NOT show a secondary CPU-only option (simplified UI)
+    expect(screen.queryByText('Download CPU-only version')).not.toBeInTheDocument();
   });
 
-  it('shows CPU-only download option when Core ML is available', async () => {
+  it('shows simple download button with Metal when recommended_backend is metal', async () => {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': {
+        ...mockAccelerationInfo,
+        coreml_available: false,
+        recommended_backend: 'metal' as const,
+      },
+      'get_downloaded_models': [],
+    }));
+
     render(<Settings onBack={() => {}} />);
 
     await waitFor(() => {
-      expect(screen.getByText('Download CPU-only version')).toBeInTheDocument();
+      expect(screen.getByText('Download with Metal')).toBeInTheDocument();
     });
   });
 
-  it('shows simple download button when Core ML is not available', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return {
+  it('shows simple download button when recommended_backend is cpu', async () => {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': {
         ...mockAccelerationInfo,
         coreml_available: false,
-      };
-      if (cmd === 'get_downloaded_models') return [];
-      return undefined;
-    });
+        metal_available: false,
+        recommended_backend: 'cpu' as const,
+      },
+      'get_downloaded_models': [],
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -564,11 +608,11 @@ describe('Settings Model Download', () => {
   });
 
   it('shows model downloaded status', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [{
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [{
         name: 'base',
         ggml_path: '/path/to/model.bin',
         coreml_path: null,
@@ -576,9 +620,8 @@ describe('Settings Model Download', () => {
         coreml_size_mb: 0,
         is_downloaded: true,
         has_coreml: false,
-      }];
-      return undefined;
-    });
+      }],
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -588,11 +631,11 @@ describe('Settings Model Download', () => {
   });
 
   it('shows Core ML acceleration status when downloaded with Core ML', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [{
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [{
         name: 'base',
         ggml_path: '/path/to/model.bin',
         coreml_path: '/path/to/coreml',
@@ -600,9 +643,8 @@ describe('Settings Model Download', () => {
         coreml_size_mb: 100,
         is_downloaded: true,
         has_coreml: true,
-      }];
-      return undefined;
-    });
+      }],
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -628,14 +670,25 @@ describe('Settings Model Download', () => {
     });
   });
 
-  it('calls download_whisper_model for CPU-only download', async () => {
+  it('calls download_whisper_model for non-coreml backends', async () => {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': {
+        ...mockAccelerationInfo,
+        coreml_available: false,
+        recommended_backend: 'metal' as const,
+      },
+      'get_downloaded_models': [],
+    }));
+
     render(<Settings onBack={() => {}} />);
 
     await waitFor(() => {
-      expect(screen.getByText('Download CPU-only version')).toBeInTheDocument();
+      expect(screen.getByText('Download with Metal')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByText('Download CPU-only version'));
+    fireEvent.click(screen.getByText('Download with Metal'));
 
     await waitFor(() => {
       expect(mockedInvoke).toHaveBeenCalledWith('download_whisper_model', {
@@ -645,14 +698,13 @@ describe('Settings Model Download', () => {
   });
 
   it('handles download failure gracefully', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'download_model_with_acceleration') throw new Error('Download failed');
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'download_model_with_acceleration': () => { throw new Error('Download failed'); },
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -665,6 +717,52 @@ describe('Settings Model Download', () => {
     // App should remain stable after error
     await waitFor(() => {
       expect(screen.getByText('Settings')).toBeInTheDocument();
+    });
+  });
+
+  it('shows Download Core ML & Load when model exists but CoreML not downloaded', async () => {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [{
+        name: 'base',
+        ggml_path: '/path/to/model.bin',
+        coreml_path: null,
+        ggml_size_mb: 142,
+        coreml_size_mb: 0,
+        is_downloaded: true,
+        has_coreml: false,
+      }],
+    }));
+
+    render(<Settings onBack={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Download Core ML & Load')).toBeInTheDocument();
+    });
+  });
+
+  it('shows Load Model when model and CoreML both downloaded', async () => {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [{
+        name: 'base',
+        ggml_path: '/path/to/model.bin',
+        coreml_path: '/path/to/coreml',
+        ggml_size_mb: 142,
+        coreml_size_mb: 100,
+        is_downloaded: true,
+        has_coreml: true,
+      }],
+    }));
+
+    render(<Settings onBack={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Load Model')).toBeInTheDocument();
     });
   });
 });
@@ -839,14 +937,13 @@ describe('Settings API Key Validation', () => {
   });
 
   it('validates OpenAI API key', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string, _args?: unknown) => {
-      if (cmd === 'get_settings') return { ...mockSettings, openai_api_key: 'sk-test', ai_provider: 'openai' };
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'validate_api_key') return true;
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': { ...mockSettings, openai_api_key: 'sk-test', ai_provider: 'openai' },
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'validate_api_key': true,
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -870,18 +967,17 @@ describe('Settings Transcription Info', () => {
   });
 
   it('shows Core ML backend status', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'get_transcription_info') return {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'get_transcription_info': {
         backend: 'CoreML',
         model: 'base',
         coreml_enabled: true,
-      };
-      return undefined;
-    });
+      },
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -892,18 +988,17 @@ describe('Settings Transcription Info', () => {
   });
 
   it('shows Metal backend status', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'get_transcription_info') return {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'get_transcription_info': {
         backend: 'Metal',
         model: 'base',
         coreml_enabled: false,
-      };
-      return undefined;
-    });
+      },
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -914,18 +1009,17 @@ describe('Settings Transcription Info', () => {
   });
 
   it('shows CPU backend status', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'get_transcription_info') return {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'get_transcription_info': {
         backend: 'Cpu',
         model: 'base',
         coreml_enabled: false,
-      };
-      return undefined;
-    });
+      },
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -935,14 +1029,13 @@ describe('Settings Transcription Info', () => {
   });
 
   it('shows no model loaded when transcription info fails', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return mockAccelerationInfo;
-      if (cmd === 'get_downloaded_models') return [];
-      if (cmd === 'get_transcription_info') throw new Error('Not initialized');
-      return undefined;
-    });
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': mockAccelerationInfo,
+      'get_downloaded_models': [],
+      'get_transcription_info': () => { throw new Error('Not initialized'); },
+    }));
 
     render(<Settings onBack={() => {}} />);
 
@@ -1034,16 +1127,15 @@ describe('Settings Performance Section', () => {
   });
 
   it('shows CUDA accelerator when available', async () => {
-    mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_settings') return mockSettings;
-      if (cmd === 'check_accessibility_permission') return true;
-      if (cmd === 'detect_acceleration') return {
+    mockedInvoke.mockImplementation(createMockInvoke({
+      'get_settings': mockSettings,
+      'check_accessibility_permission': true,
+      'detect_acceleration': {
         ...mockAccelerationInfo,
         cuda_available: true,
-      };
-      if (cmd === 'get_downloaded_models') return [];
-      return undefined;
-    });
+      },
+      'get_downloaded_models': [],
+    }));
 
     render(<Settings onBack={() => {}} />);
 

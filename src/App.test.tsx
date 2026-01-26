@@ -145,6 +145,23 @@ describe('App Navigation', () => {
       };
       if (cmd === 'get_downloaded_models') return [];
       if (cmd === 'get_transcription_info') throw new Error('Not initialized');
+      if (cmd === 'list_input_devices') return [{
+        id: 'built-in',
+        name: 'MacBook Pro Microphone',
+        sample_rate: 48000,
+        channels: 1,
+        is_default: true,
+        is_selected: false,
+        device_type: 'built-in',
+      }];
+      if (cmd === 'check_microphone_status') return {
+        has_input_devices: true,
+        device_count: 1,
+        selected_device_available: true,
+        selected_device_name: 'MacBook Pro Microphone',
+        warning: null,
+      };
+      if (cmd === 'get_calibration_result') return null;
       return undefined;
     });
 
