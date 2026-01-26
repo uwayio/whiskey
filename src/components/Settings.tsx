@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -146,6 +146,7 @@ export default function Settings({ onBack: _onBack }: Props) {
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [isDownloadingModel, setIsDownloadingModel] = useState(false);
+  const [isLoadingModel, setIsLoadingModel] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
   const [hasAccessibilityPermission, setHasAccessibilityPermission] = useState(true);
   const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
@@ -317,8 +318,19 @@ export default function Settings({ onBack: _onBack }: Props) {
   }
 
   async function downloadModel(includeCoreml: boolean = false) {
-    setIsDownloadingModel(true);
+    // Check if the model is already downloaded using current state
+    // Note: We read downloadedModels directly here since this is called on user action
+    // and we need the current value at call time, not a stale closure value
+    const currentModel = downloadedModels.find(m => m.name === settings.whisper_model);
+    const isModelDownloaded = currentModel?.is_downloaded ?? false;
+
+    if (isModelDownloaded) {
+      setIsLoadingModel(true);
+    } else {
+      setIsDownloadingModel(true);
+    }
     setDownloadProgress(null);
+
     try {
       // Use the new acceleration-aware download if Core ML is requested
       if (includeCoreml && accelerationInfo?.coreml_available) {
@@ -326,19 +338,20 @@ export default function Settings({ onBack: _onBack }: Props) {
           model: settings.whisper_model,
           includeCoreml: true,
         });
-        setMessage("Model downloaded with Core ML acceleration!");
+        setMessage(isModelDownloaded ? "Model loaded successfully!" : "Model downloaded with Core ML acceleration!");
       } else {
         await invoke("download_whisper_model", { model: settings.whisper_model });
-        setMessage("Model downloaded successfully!");
+        setMessage(isModelDownloaded ? "Model loaded successfully!" : "Model downloaded successfully!");
       }
       // Refresh model list and transcription info
       await loadDownloadedModels();
       await loadTranscriptionInfo();
       setTimeout(() => setMessage(""), 3000);
     } catch (e) {
-      setMessage(`Download failed: ${e}`);
+      setMessage(isModelDownloaded ? `Load failed: ${e}` : `Download failed: ${e}`);
     } finally {
       setIsDownloadingModel(false);
+      setIsLoadingModel(false);
       setDownloadProgress(null);
     }
   }
@@ -455,6 +468,16 @@ export default function Settings({ onBack: _onBack }: Props) {
       return () => window.removeEventListener("keydown", handleKeyDown);
     }
   }, [isRecordingHotkey, handleKeyDown]);
+
+  // Memoized model lookup to avoid duplicate lookups across renders
+  const selectedModelInfo = useMemo(() => {
+    const model = downloadedModels.find(m => m.name === settings.whisper_model);
+    return {
+      model,
+      isModelDownloaded: model?.is_downloaded ?? false,
+      hasCoreml: model?.has_coreml ?? false,
+    };
+  }, [downloadedModels, settings.whisper_model]);
 
   return (
     <div className="max-w-2xl mx-auto">
@@ -692,57 +715,67 @@ export default function Settings({ onBack: _onBack }: Props) {
               })}
             </div>
 
-            {/* Download buttons */}
+            {/* Download/Load buttons */}
             <div className="space-y-2">
               {accelerationInfo?.coreml_available ? (
                 <>
                   <button
                     onClick={() => downloadModel(true)}
-                    disabled={isDownloadingModel}
+                    disabled={isDownloadingModel || isLoadingModel}
                     className="w-full px-4 py-3 bg-orange-500 text-white rounded-xl font-medium hover:bg-orange-600 disabled:opacity-50 transition-colors"
                   >
-                    {isDownloadingModel && downloadProgress
+                    {isLoadingModel
+                      ? "Loading model..."
+                      : isDownloadingModel && downloadProgress
                       ? `Downloading ${downloadProgress.file_type === 'coreml' ? 'Core ML' : 'Model'}... ${downloadProgress.progress}%`
+                      : selectedModelInfo.isModelDownloaded
+                      ? selectedModelInfo.hasCoreml
+                        ? "Load Model"
+                        : "Download Core ML & Load"
                       : "Download with Core ML (Recommended)"}
                   </button>
                   <button
                     onClick={() => downloadModel(false)}
-                    disabled={isDownloadingModel}
+                    disabled={isDownloadingModel || isLoadingModel}
                     className="w-full px-4 py-2 bg-gray-100 text-gray-700 rounded-xl font-medium hover:bg-gray-200 disabled:opacity-50 transition-colors text-sm"
                   >
-                    Download CPU-only version
+                    {isLoadingModel
+                      ? "Loading model..."
+                      : isDownloadingModel && downloadProgress
+                      ? `Downloading Model... ${downloadProgress.progress}%`
+                      : selectedModelInfo.isModelDownloaded
+                      ? "Load CPU-only"
+                      : "Download CPU-only version"}
                   </button>
                 </>
               ) : (
                 <button
                   onClick={() => downloadModel(false)}
-                  disabled={isDownloadingModel}
+                  disabled={isDownloadingModel || isLoadingModel}
                   className="w-full px-4 py-3 bg-orange-500 text-white rounded-xl font-medium hover:bg-orange-600 disabled:opacity-50 transition-colors"
                 >
-                  {isDownloadingModel && downloadProgress
-                    ? `Downloading... ${downloadProgress.progress}%`
+                  {isLoadingModel
+                    ? "Loading model..."
+                    : isDownloadingModel && downloadProgress
+                    ? `Downloading Model... ${downloadProgress.progress}%`
+                    : selectedModelInfo.isModelDownloaded
+                    ? "Load Model"
                     : "Download Model"}
                 </button>
               )}
 
               {/* Show model status */}
-              {(() => {
-                const currentModel = downloadedModels.find(m => m.name === settings.whisper_model);
-                if (currentModel?.is_downloaded) {
-                  return (
-                    <div className="flex items-center gap-2 text-sm text-green-600 mt-2">
-                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                      </svg>
-                      <span>
-                        Model downloaded
-                        {currentModel.has_coreml && " with Core ML acceleration"}
-                      </span>
-                    </div>
-                  );
-                }
-                return null;
-              })()}
+              {selectedModelInfo.isModelDownloaded && (
+                <div className="flex items-center gap-2 text-sm text-green-600 mt-2">
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                  </svg>
+                  <span>
+                    Model downloaded
+                    {selectedModelInfo.hasCoreml && " with Core ML acceleration"}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Language Selection */}
